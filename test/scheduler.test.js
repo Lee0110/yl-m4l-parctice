@@ -127,8 +127,8 @@ test('循环折返：先释放上一轮全部示范音，再开始新一轮，�
   const sch = mk();
   const targets = [
     T('first', 'left', 60, 0, 0.5),
-    T('long', 'left', 64, 2, 3.9),
-    T('last', 'left', 67, 3.5, 3.9),
+    T('long', 'left', 64, 2, 4.3),
+    T('last', 'left', 67, 3.5, 4.3),
   ];
   let u = sch.update(trAt(0, false), targets, ['left']);
   u = sch.update(trAt(0, true), targets, ['left']);
@@ -139,15 +139,17 @@ test('循环折返：先释放上一轮全部示范音，再开始新一轮，�
   assert.deepEqual(u.bytes, [0x90, 64, 80]);
   u = sch.update(trAt(3.51, true), targets, ['left']);
   assert.deepEqual(u.bytes, [0x90, 67, 80]);
-  // 在 3.9 前折返到 0.02（Live loop [0,4)）
-  const wallBefore = 100 + 3.6 * 500;
-  const wallAfter = wallBefore + 20;
-  u = sch.update({ beat: 0.02, wallMs: wallAfter, playing: true, bpm: 120 }, targets, ['left']);
-  // 3.6→3.51 的 wall 需要已同步；上面最后样本是 3.51 拍 = 100+1755=1855ms；这里用 1875ms 作为回绕后样本，前进约 0.04 拍
+  // 采样到接近循环右边界，再折返到 0.02（Live loop [0,4)）
+  u = sch.update(trAt(3.99, true), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  const wallBefore = 100 + 3.99 * 500;
+  const wallAfter = wallBefore + 5;
+  u = sch.update({ beat: 0.02, wallMs: wallAfter, playing: true, bpm: 120, loop: true, loopStart: 0, loopEnd: 4 }, targets, ['left']);
+  assert.equal(u.jumpKind, 'wrap');
   assert.deepEqual(u.bytes, [0x80, 64, 0, 0x80, 67, 0, 0x90, 60, 80]);
   assert.deepEqual(sch.getActiveVoices().map(v => v.targetId), ['first']);
   // 之后同一轮内不再重复触发 60
-  u = sch.update({ beat: 0.2, wallMs: wallAfter + (0.2 - 0.02) * 500, playing: true, bpm: 120 }, targets, ['left']);
+  u = sch.update({ beat: 0.2, wallMs: wallAfter + (0.2 - 0.02) * 500, playing: true, bpm: 120, loop: true, loopStart: 0, loopEnd: 4 }, targets, ['left']);
   assert.deepEqual(u.bytes, []);
 });
 
@@ -184,10 +186,10 @@ test('播放中向前定位：释放活动音、不追补跳过的起音', () =>
   let u = sch.update(trAt(0, false), targets, ['left']);
   u = sch.update(trAt(0, true), targets, ['left']);
   u = sch.update(trAt(0.5, true), targets, ['left']);
-  // 定位 8.01；前一个样本 0.5 wall=350ms，新样本 8.01 对应 4105ms（20ms 后）
+  // 定位到 8.0 起音位置；前一个样本 0.5 wall=350ms，新样本 8.0 墙钟 +20ms
   const wall0 = 100 + 0.5 * 500;
-  u = sch.update({ beat: 8.01, wallMs: wall0 + 20, playing: true, bpm: 120 }, targets, ['left']);
-  // 先释放 a(60)；跳过的 skipped 不触发；b(64) 起音 8.0 位于定位落点之后（lower≈7.97），触发一次
+  u = sch.update({ beat: 8.0, wallMs: wall0 + 20, playing: true, bpm: 120 }, targets, ['left']);
+  // 先释放 a(60)；跳过的 skipped 不触发；b(64) 恰好位于定位落点（含）触发一次
   assert.deepEqual(u.bytes, [0x80, 60, 0, 0x90, 64, 80]);
   assert.deepEqual(sch.getActiveVoices().map(v => v.targetId), ['b']);
 });
@@ -232,25 +234,26 @@ test('同音示范重叠（左右手同音高）：两个来源都释放才发�
 test('现场按住同音时循环折返释放示范不截断现场；现场松手才发声 Off', () => {
   const arb = new MidiArbiter();
   const sch = mk(arb);
-  const targets = [T('a', 'left', 60, 0, 2)];
+  const targets = [T('a', 'left', 60, 0, 4.1)];
   let u = sch.update(trAt(0, false), targets, ['left']);
   u = sch.update(trAt(0, true), targets, ['left']);
   assert.deepEqual(u.bytes, [0x90, 60, 80]);
   // 现场按下同音 60（经 core 的 arbiter.liveNoteOn）
   const liveOn = arb.liveNoteOn(0, 60, 100, [0x90, 60, 100]);
   assert.deepEqual(liveOn, [0x90, 60, 100]);
-  // 正常播放到 1.5 拍
-  u = sch.update(trAt(1.5, true), targets, ['left']);
+  // 正常播放到循环右边界附近（目标持续到循环边界后，折返时释放）
+  u = sch.update(trAt(3.99, true), targets, ['left']);
   assert.deepEqual(u.bytes, []);
   // 循环折返释放旧示范：现场仍按住，不应发 Off
-  const wallAt15 = 100 + 1.5 * 500;
-  const wrapWall = wallAt15 + 20;
-  u = sch.update({ beat: 0.02, wallMs: wrapWall, playing: true, bpm: 120 }, targets, ['left']);
+  const wallAt399 = 100 + 3.99 * 500;
+  const wrapWall = wallAt399 + 5;
+  u = sch.update({ beat: 0.02, wallMs: wrapWall, playing: true, bpm: 120, loop: true, loopStart: 0, loopEnd: 4 }, targets, ['left']);
+  assert.equal(u.jumpKind, 'wrap');
   assert.deepEqual(u.bytes, [0x90, 60, 80]); // 新一轮示范触发，没有 Off
   // 现场松手：示范还按住 → 暂缓
   assert.deepEqual(arb.liveNoteRelease(0, 60, [0x80, 60, 0]), []);
-  // 新示范到 2.0 结束才发 Off
-  u = sch.update({ beat: 2.01, wallMs: wrapWall + (2.01 - 0.02) * 500, playing: true, bpm: 120 }, targets, ['left']);
+  // 关闭循环并推进过结束拍：最后来源已松开，才发 Off
+  u = sch.update({ beat: 4.11, wallMs: wrapWall + (4.11 - 0.02) * 500, playing: true, bpm: 120 }, targets, ['left']);
   assert.deepEqual(u.bytes, [0x80, 60, 0]);
   assert.deepEqual(arb.getLivePitches(), []);
 });

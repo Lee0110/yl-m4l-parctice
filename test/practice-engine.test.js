@@ -129,17 +129,17 @@ test('循环折返：释放上一轮示范并重新触发；判定命中状态�
   assert.equal(e.lastJudgment.kind, 'hit');
   assert.equal(e.stats.hits, 1);
   e.handleLiveBytes([0x80, 60, 0]);
-  // 正常到 1.5 拍（示范 0.5 已结束）
+  // 正常前进到循环右边界附近（示范 0.5 已结束）
   e.tick(trAt(0.6, true));
-  e.tick(trAt(1.5, true));
-  // 循环折返到 0.02：墙面时钟只前进 20ms（从 1.5 拍对应墙钟之后）
-  const wallBeforeWrap = 100 + 1.5 * 500; // 850
+  e.tick(trAt(3.99, true));
+  // 循环折返 [0,4) 到 0.02：墙面时钟只前进 5ms（从 3.99 拍对应墙钟之后）
+  const wallBeforeWrap = 100 + 3.99 * 500;
   const wrapWall = wallBeforeWrap + 20;
-  const outWrap = e.tick({ beat: 0.02, bpm: 120, playing: true, wallMs: wrapWall });
+  const outWrap = e.tick({ beat: 0.02, bpm: 120, playing: true, wallMs: wrapWall, loop: true, loopStart: 0, loopEnd: 4 });
   assert.deepEqual(outWrap, [0x90, 60, 90]);
   assert.equal(e.lastJudgment.kind, 'none'); // 折返重置
   // 新一轮同音按下：同一目标 id 可再次命中
-  e.tick({ beat: 0.03, bpm: 120, playing: true, wallMs: wrapWall + 5 });
+  e.tick({ beat: 0.03, bpm: 120, playing: true, wallMs: wrapWall + 5, loop: true, loopStart: 0, loopEnd: 4 });
   const live2 = e.handleLiveBytes([0x90, 60, 100]);
   assert.deepEqual(live2, [0x90, 60, 100]);
   assert.equal(e.lastJudgment.kind, 'hit');

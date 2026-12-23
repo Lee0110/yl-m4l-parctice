@@ -5,6 +5,8 @@
   "description": "YL 练琴：Ableton Live 12 / Max for Live MIDI 效果器（看谱、示范、分手跟练）",
   "scripts": {
     "build": "node tools/build.mjs",
-    "test": "node --test test/*.test.js"
+    "test": "node tools/verify.mjs",
+    "test:unit": "node --test test/*.test.js",
+    "verify": "node tools/verify.mjs"
   }
 }

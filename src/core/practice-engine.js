@@ -59,6 +59,8 @@ function PracticeEngine(options) {
   this.transport = { beat: 0, bpm: 120, playing: false, wallMs: 0, loop: false, loopStart: 0, loopEnd: 0 };
   this.receivedLive = false;
   this.lastJudgment = { kind: 'none' };
+  this.autoSuspended = false;
+  this.suspendReason = '';
   this.stats = {
     liveNoteOn: 0,
     liveNoteOff: 0,
@@ -69,6 +71,7 @@ function PracticeEngine(options) {
     hits: 0,
     early: 0,
     late: 0,
+    suspended: 0,
   };
 }
 
@@ -125,7 +128,9 @@ PracticeEngine.prototype.tick = function (transport) {
     loopStart: Number(tr.loopStart) || 0,
     loopEnd: Number(tr.loopEnd) || 0,
   };
-  var res = this.scheduler.update(this.transport, this.index.targets, this.policy.autoRoles);
+  // 谱面读取持续失败等导致自动演奏暂停时，仍跟踪 transport 但不生成新示范音
+  var roles = this.autoSuspended ? [] : this.policy.autoRoles;
+  var res = this.scheduler.update(this.transport, this.index.targets, roles);
   if (res.discontinuity || !this.transport.playing) {
     this.judge.reset();
     this.lastJudgment = { kind: 'none' };
@@ -174,9 +179,24 @@ PracticeEngine.prototype.handleLiveBytes = function (bytes) {
 };
 
 PracticeEngine.prototype._evaluateLiveAttack = function (ev) {
-  if (!this.settings.feedbackOn || !this.transport.playing) {
+  if (!this.settings.feedbackOn || !this.transport.playing || this.autoSuspended) {
     this.lastJudgment = { kind: 'none' };
     return;
+  }
+  // 有效判定候选受 Arrangement loop 左闭右开区间约束（评审 CR-11）
+  var tr = this.transport;
+  var loopOn = !!tr.loop && tr.loopEnd - tr.loopStart > 1e-9;
+  var candidates = [];
+  for (var i = 0; i < this.visibleTargets.length; i++) {
+    var t = this.visibleTargets[i];
+    if (loopOn) {
+      if (tr.beat >= tr.loopStart - 1e-9) {
+        if (!(t.onsetBeat >= tr.loopStart - 1e-9 && t.onsetBeat < tr.loopEnd - 1e-9)) continue;
+      } else if (t.onsetBeat >= tr.loopEnd - 1e-9) {
+        continue; // 播放头在循环前：循环右边界及之后的目标在本轮不会播放
+      }
+    }
+    candidates.push(t);
   }
   var result = this.judge.evaluate({
     pitch: ev.note,
@@ -185,7 +205,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev) {
     hitMs: this.settings.hitMs,
     earlyLateMs: this.settings.earlyLateMs,
     calibrationMs: this.settings.calibrationMs,
-    targets: this.visibleTargets,
+    targets: candidates,
     playing: true,
   });
   this.lastJudgment = result;
@@ -194,8 +214,43 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev) {
   else if (result.kind === 'late') this.stats.late++;
 };
 
+// Transport 失联：释放示范活动音并丢弃位置连续性；现场输入不影响，恢复后不追补（CR-03）
+PracticeEngine.prototype.transportLost = function (reason) {
+  var res = this.scheduler.transportLost(reason || 'transport_lost');
+  this.judge.reset();
+  this.lastJudgment = { kind: 'none' };
+  for (var i = 0; i < res.events.length; i++) {
+    if (res.events[i].type === 'off') this.stats.demoOff++;
+  }
+  return res.bytes;
+};
+
+// 谱面持续不可用时停止自动演奏（释放示范、保护现场按住的音），恢复后显式恢复（CR-09）
+PracticeEngine.prototype.suspendAutomation = function (reason) {
+  if (this.autoSuspended) return [];
+  this.autoSuspended = true;
+  this.suspendReason = reason || 'suspended';
+  this.stats.suspended++;
+  var res = this.scheduler.releaseAllNow(this.suspendReason);
+  this.judge.reset();
+  this.lastJudgment = { kind: 'none' };
+  for (var i = 0; i < res.events.length; i++) {
+    if (res.events[i].type === 'off') this.stats.demoOff++;
+  }
+  return res.bytes;
+};
+
+PracticeEngine.prototype.resumeAutomation = function () {
+  if (!this.autoSuspended) return;
+  this.autoSuspended = false;
+  this.suspendReason = '';
+  this.judge.reset();
+};
+
 // panic：停止全部示范并清亮键；不影响 Live 播放与后续现场转发
 PracticeEngine.prototype.panic = function () {
+  // “停止示范并清亮键”：同时关闭示范与伴弹，直到用户主动重新打开（评审 CR-07）
+  this.setSettings({ demoOn: false, accompanyOn: false });
   this.scheduler.clearActive();
   this.judge.reset();
   this.lastJudgment = { kind: 'none' };

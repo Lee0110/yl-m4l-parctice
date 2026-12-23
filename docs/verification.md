@@ -1,6 +1,8 @@
 # YL 练琴 验证记录
 
 > 记录原则：只写实际执行过的检查与实测数据；自动化/静态检查与 Live 真机结果分开；未执行项明确写「待执行」，不把未验证写成已通过。真机手感、延迟须 ASM49 + 实际音源 + 实际缓冲区手测，虚拟输入不能代替。
+>
+> 本记录在 2026-12-23 评审 [2026-12-23-01](../review/2026-12-23-01.md)（ENG-03）后校准：历史批次保留并纠正混写，新增离线修复批次与 Live 实际进度，不把 Node/VM 结果写成真机结果。
 
 ## 1. 环境
 
@@ -8,11 +10,12 @@
 | --- | --- | --- |
 | 日期 | 2026-12-23 | 会话日期 |
 | 系统 | macOS 27.2.1（Build 26B131），arm64 | `sw_vers` / `uname -m` |
-| Live | Ableton Live 12 Suite **12.4.3**（2026-07-07_e3d8be4d07） | `Info.plist` |
+| Live | Ableton Live 12 Suite **12.4.3**（2026-07-07_e3d8be4d07） | `Info.plist`；已打开的 Live 主窗口标题 `Untitled` |
 | Max for Live | Live 随附 Max **9.1.4**（6cc4519e5c9） | 随附 `Max.app/Contents/Info.plist` |
 | 工具 | Node.js v24.22.3、Python 3.9（Xcode） | `node -v` 等 |
 | 测试素材 | 旧仓库 `yl-ai-daw/docs/DAW练琴轨_开发交接包/fixtures/` 可只读访问 | 本地核对 |
-| 真机 ASM49 / 钢琴音源 / 音频接口 | 尚未验证（本轮未连接手测） | — |
+| Live 当前工程（观察） | `Untitled`，4 轨：`1 MIDI`、`2 MIDI`、`3 Audio`、`4 Audio`；120 BPM；状态栏 44.1 kHz；无音源/片段（仅截图观察，未修改） | Computer Use 截图 |
+| 真机 ASM49 / 钢琴音源 / 音频接口 / 缓冲区 | 尚未确认与手测 | — |
 
 素材只读核对（SMF 解析，未改动原文件）：
 
@@ -23,52 +26,60 @@
 | `05-boundary.mid` | 格式 0，7 个起音，音高 35–85（含 C2=36 以下与 C6=84 以上的越界音，可用于越界提示） |
 | `01-4536251-full.mid` | LH 8 / RH 24 / Bass 16 / Drums 96，与 hands 一致 |
 
-## 2. 自动化与静态检查（已执行）
+## 2. 历史批次（保留）
+
+| 批次 | 版本/提交 | `.amxd` 大小 | 自动化结果 | 边界说明 |
+| --- | --- | --- | --- | --- |
+| 初次 M0 骨架 | 2026-12-23（首次提交前） | 36,285 字节 | 21 / 21 Node 测试 | 仅离线逻辑/VM/容器静态检查；未 Live 加载。旧记录把此批次大小与后一批次测试数混写，现校准 |
+| 评审基线 | `e4e5eaf`（评审 2026-12-23-01 时工作区） | 120,647 字节 | 83 / 83 Node 测试 | 仅离线逻辑/假 LiveAPI/假 mgraphics；评审时 Git 无提交、未 Live 加载；评审发现 CR-01 至 CR-11 等 |
+| 评审修复批次 | 基线之后工作区修复（提交见 git log / 评审记录） | 136,011 字节 | 108 / 108 Node 测试 | `npm test` 先重建再测；仅离线验证，Live 实测受桌面锁定阻塞（见 §4），不等于真机通过 |
+
+## 3. 当前自动化与静态检查（修复批次）
 
 | 编号 | 检查 | 结果 | 证据 |
 | --- | --- | --- | --- |
-| A01 | `node tools/build.mjs` 构建 `.maxpat` / `.amxd` | 通过 | `build/YL-Practice.maxpat`、`dist/YL-Practice.amxd` 生成；本次 `.amxd` 36,285 字节 |
-| A02 | `node --test test/*.test.js` | **83 / 83 通过** | 引擎解析/仲裁、手部策略、Arrangement 目标索引、示范调度、判定、PracticeEngine 集成、视图模型、LOM 快照/网关、Max 胶水 VM 模拟（含假 Live Set 集成）、v8ui 假绘图/点击模拟、产物结构 |
-| A03 | MIDI 字节流解析单测 | 通过 | Note On/Off、力度 0、运行状态、CC、弯音、触后、Program、Channel Pressure、SysEx、Real-time、System Common、孤立字节 |
-| A04 | 方案 B 同音重叠仲裁单测 | 通过 | 示范先按/现场先松、现场先按/示范先松、双方都松开、同音多示范来源、不同通道/音高独立、力度 0 Note On、panic 只对含示范键发 Off 并清空 |
-| A05 | Max 胶水层 VM 模拟 | 通过 | 用假的 `LiveAPI`/`outlet`/`post` 运行 `build/core.bundle.js`：初始化前不出声、初始化后快照字段正确、原始字节按消息顺序输出（运行状态会补回显式状态字节，语义等价）、同音重叠暂缓 Note Off、panic 输出正确 |
-| A06 | 产物结构检查 | 通过 | `.amxd` 为 `ampf(mmmm)` + `meta` + `ptch` 容器；嵌入源码为 `v8`/`v8ui` `textfile.embed=1`；`pcontrol → p 练琴窗` 连线存在；无第三方依赖、无 `require(` |
-| A07 | 手部策略（`policy.js`） | 通过 | 默认设置、双手/只练左手/只练右手 × 示范 × 伴弹全部组合符合 5.5.2 表；双手自动关闭伴弹；未分手隐藏计数；参数边界归一 |
-| A08 | Arrangement 目标索引（`score.js`） | 通过 | 片段位置/起止标记裁切/长音裁断；片段 Loop 开关与循环括号展开（含 start_marker 非零、片段右缘短于 loop_end）；片段/音符静音、非 MIDI、未参与角色过滤；弹奏轨误设为谱面轨拒绝并报告；越界音统计；目标 id 稳定可同步 |
-| A09 | 示范调度（`scheduler.js`） | 通过 | 起止触发/结束释放；和弦顺序；播放/暂停/恢复/停止；循环折返先释放新轮首音不重复；定位长音中间不重触发；向前定位不追补；策略切换释放不允许的活动音；谱面删除/改音高/改起音/改时值同步；90 BPM 与轮询延迟不误判定位；同音重叠方案 B 保护现场按住音 |
-| A10 | 判定（`judge.js`） | 通过 | ±40 ms 含边界命中；40–150 ms early/late；>150 ms none；最近同音高目标；不同音高不匹配；同目标只命中一次；校准正负号与减法；按 BPM 换算；播放外不判定 |
-| A11 | PracticeEngine 集成（`practice-engine.js`） | 通过 | T02 目标的角色筛选/隐藏计数；T03 示范与现场共存、现场长音不被示范释放截断；切换手部/关示范释放；循环折返重置判定并允许下一轮命中；校准/阈值即时生效与反馈关闭；panic 清理与恢复；状态文案分支；谱面改动无幽灵音 |
-| A12 | 练琴窗视图模型（`view-model.js`） | 通过 | 49 键 C2–C6（29 白 + 20 黑）几何；音块下沿=起音、上沿=结束；长音跨判定线只画剩余；预览 4/8/16 只改窗口；循环内短循环多轮展开、跨右边界裁断、折返线；loop 外/已结束不画；越界音方向与音名提示；实按与目标同键两个状态同时保留 |
-| A13 | LOM 只读快照/网关（`lom-snapshot.js` / `lom-gateway.js`） | 通过（假 LiveAPI） | 遍历 tracks / arrangement_clips，读取时间线位置/标记/循环/静音/clip 类型/notes；角色按 key/name/index 或函数解析；弹奏轨按 path/id 标记；notes 结果兼容 JSON 字符串/对象/Dict 风格；异常返回空并记录不崩溃；全程只读调用 |
-| A14 | max-core v0.2 集成 VM 模拟 | 通过 | 用假 LiveAPI 构造 2 轨 Set（弹奏轨 + LH 谱面 clip）：初建无目标 → `cmd role` 配角色 → `cmd set demoOn 1` → 播放到 onset 发示范 Note On → 现场同音按下原样转发并命中 → UI 快照含 targets/visibleTargets/demoActive/lastKind/statusCode/tracks；改角色后活动示范在下一次轮询释放 |
-| A15 | v8ui 界面逻辑模拟（假 mgraphics + 假 outlet） | 通过（非真实渲染） | 空快照/正常/错误/暂停/循环/越界/不同窗口尺寸下 `paint()` 不抛错；点击示范、预览、反馈、panic、手部循环、伴弹（仅单手可用）、角色循环发出的 `cmd` 消息正确；弹奏轨无角色按钮；诊断浮层可切换；空白/右键不发送命令。**没有验证真实像素、中文字体渲染、窗口尺寸与鼠标坐标** |
+| A01 | `npm test`（`node tools/verify.mjs`：先 `tools/build.mjs` 重建） | 通过 | 生成 `build/core.bundle.js`、`build/ui.bundle.js`、`build/YL-Practice.maxpat`、`dist/YL-Practice.amxd`（136,011 字节）及 `build/manifest.json` |
+| A02 | `node --test test/*.test.js` | **108 / 108 通过** | 纯逻辑、LOM 网关/快照、假 Live Set 的 max-core VM 集成、假 mgraphics 的 UI 点击/重绘模拟、产物/清单结构；全部为离线 |
+| A03 | 构建产物结构与哈希清单 | 通过 | `.amxd` 为 `ampf(mmmm)` + `meta` + `ptch`；所有 patchline 端点存在；嵌入源码为 v8/v8ui 自包含；`build/manifest.json` 输入/输出 SHA-256 与当前文件一致（ENG-02） |
+| A04 | 过期产物识别 | 通过 | 在 `/tmp` 副本改 `src/core/policy.js` 后仅跑 `node --test test/artifact.test.js` 按预期失败（提示源码已变更请运行 `npm test`）；随后 `node tools/verify.mjs` 自动重建并 108/108 通过 |
+| A05 | 评审回归（CR-01～CR-11 对应测试） | 通过（离线） | `test/review-regressions.test.js`（11 条）、`test/review-max-core.test.js`（7 条）、`test/lom.test.js`（CR-06/CR-09/PERF-01 等）、`test/practice-ui.test.js`（CR-10/PERF-03）、`test/artifact.test.js`（ENG-02）；具体映射见评审记录 |
+| A06 | PERF-01 模拟调用量对比（同一 5 轨/5 片段夹具，3 条活动角色轨含静音/音频/未参与轨） | 通过（离线模拟） | 基线 `get_notes_extended` 5 次（含 2 条未参与轨与 1 个静音 MIDI 片段）、枚举 `arrangement_clips` 的轨 5 条；修复后音符读取 2 次（仅未静音 MIDI 片段）、枚举轨 3 条 |
+| A07 | PERF-02 模拟热路径对比（5,000 目标 × 1,000 tick，120 BPM，同一 stub 仲裁器） | 通过（离线模拟） | 基线 888.4 ms、优化后 4.2 ms（约 210×），触发数均 1,999、输出字节均 11,991；测试断言含结果一致性；**非 Live CPU/延迟实测** |
+| A08 | PERF-03 模拟消息大小/解析对比（5,000 目标） | 通过（离线模拟） | 旧逐帧 `ylsnap` 130,107 字节；新逐帧 `ylsnap` 827 字节（−99.4%），目标清单改由 `ylchart` 129,314 字节仅在变化时发送；单次 JSON.parse 平均 0.689 ms → 0.0025 ms（200 次平均，Node，非 v8ui 实测） |
+| A09 | ENG-04 版本基线 | 已完成（见下） | 基线提交 `e4e5eaf`（评审前工作区全量，含 review）；修复提交见 `git log` 与评审记录 |
+| A10 | UI 模拟（假 mgraphics） | 通过（非渲染） | `test/practice-ui.test.js`：空/错误/暂停/循环/越界状态重绘不抛错；示范/预览/反馈/panic/手部/伴弹/角色按钮 cmd 正确；16 轨 + 长名称分页在 760×520 下全部非弹奏轨可访问；`ylchart` 缓存与缺图请求一次。**未验证真实像素、中文字体、窗口几何与真实鼠标坐标** |
 
-说明：A05 是 Node VM 中的逻辑模拟，验证的是胶水逻辑与事件顺序，**不代表 Live 已加载或已发声**；A03/A04 中的运行状态输入在输出端会展开成显式状态字节（如 `90 40 00`），MIDI 语义一致，不是逐字节压缩格式的 bit-for-bit 复制。
+说明：A01–A10 均为离线检查。运行态 LiveAPI/v8/v8ui、真实音源发声、实际 MIDI 延迟、CPU 与 ASM49 手感均未验证。
 
-## 3. M0 设备级验证（待执行）
+## 4. Live 实际进度（已操作，但尚未加载设备）
 
-| 编号 | 验证项（对应设计 §5） | 状态 | 备注 / 下一步 |
+Computer Use 已获授权并确认可以控制 Live 窗口（读取窗口列表与截图；向主窗口发送点击 `dispatched: true`）。实际尝试步骤：
+
+1. 观察到 Live 主窗口 `Untitled`（1512×949，AX title `Untitled`）与上述 4 轨空工程；Max 控制台未查看。
+2. 在浏览器 Places 调用 “Add Folder…”：首次误把 `/Users/lee0110/Developer` 添加为 `Developer`（仍留在 Live 浏览器 Places，待解锁后可移除）。
+3. 重新打开 Add Folder 原生对话框，通过搜索定位到项目 `dist` 文件夹并选中，界面显示 `YL-Practice.amxd`；**在点击 Open 前 macOS 会话锁定**，Computer Use 返回 `SESSION_LOCKED`，按规则停止 UI 操作，未重试。
+4. 因此 `dist/YL-Practice.amxd` 尚未放入 Live 浏览器/轨设备链，未加载、未发声、未测 M0。
+
+| 编号 | 验证项 | 当前状态 | 说明 |
 | --- | --- | --- | --- |
-| V-M0-01 | Live 12.4.3 加载 `dist/YL-Practice.amxd`，Max 控制台无错误；`v8`/`v8ui`/`LiveAPI` 在 M4L 运行时可用 | **待执行** | 尝试用桌面控制打开 Live 时，访问授权请求超时；按工具规则未重试。需用户批准桌面控制授权后执行，或用户手动加载 |
-| V-M0-02 | `midiin → v8 → midiout` 实机事件完整性（Note/CC/Bend/Aftertouch/SysEx）与相对直连模板的额外延迟 | **待执行** | 前置 V-M0-01；需实际发声与 MIDI 监视；真机 ASM49 手测 |
-| V-M0-03 | `[metro 5]` 轮询 `current_song_time` 实际节拍、更新步进与抖动；一次读取耗时 | **待执行** | 前置 V-M0-01；看浮窗诊断与 Max 控制台 `[YL] M0 diag …`；据此确定 M1 调度周期/插值 |
-| V-M0-04 | 浮窗打开/关闭/重开/缩放/中文渲染；关闭窗口不影响核心轮询与 MIDI 转发 | **待执行** | 前置 V-M0-01；需截图记录窗口外观与实际尺寸 |
-| V-M0-05 | LOM 读取 Arrangement clips 的最小自检（属性可用性、Loop/静音语义） | **待执行** | M0 读取自检 + M1 用素材复核；不写入任何 clip |
+| V-M0-01 | Live 12.4.3 加载 `.amxd`、Max 控制台无错误、v8/v8ui/LiveAPI 可用 | **待执行（桌面锁定）** | 原生对话框停在选中 `dist` 状态；解锁后点击 Open/加载再记录 |
+| V-M0-02 | `midiin → v8 → midiout` 实际事件完整性与额外延迟 | **待执行** | 需先加载；需实际 MIDI 输入/音源；ASM49 手测 |
+| V-M0-03 | `[metro 5]` 轮询 `current_song_time` 实际步进/抖动/读取耗时 | **待执行** | 解锁后看浮窗/控制台 `[YL] diag` 并记录 |
+| V-M0-04 | 浮窗打开/关闭/重开/缩放/中文渲染；关窗不中断核心 | **待执行** | 需实际 v8ui 截图/点击 |
+| V-M0-05 | LOM 实际 Arrangement clips 属性、Loop/静音语义、读取失败状态 | **待执行** | 真实 LiveAPI 与假对象可能有差异，需实测 |
+| LIVE-02 | T02–T09、T12 演奏闭环、性能与 20 轮循环 | **待执行** | 依赖 §4 解锁后的 M0/M1 实测；真机项另需 ASM49/音源 |
 
-## 4. 未验证与已知限制（随进度更新）
+## 5. 未验证与已知限制
 
-- 真机与 Live 实测全部 **未执行**：目前仅完成离线逻辑测试与构建产物结构检查，不能宣称 M0 已通过。
-- 尚未在 Live 中确认 `v8 2 1 @embed 1` 的双 outlet 参数语法、`live.thisdevice → init` 消息分发、`v8ui` 在 M4L 中的可用性与 `mgraphics` 中文字体渲染。
-- 尚未确认 `[pcontrol]` 打开的子 patcher 浮窗在 Live 12.4.3 下的初始尺寸、缩放行为与关闭后重开行为。
-- 尚未实测 `LiveAPI.get('current_song_time')` 的更新粒度，因此设计中关于插值与调度的假设仍待 V-M0-03 回填。
-- 功能范围：M0 设备骨架已构建；`max-core.js` v0.2 已接 `PracticeEngine`、只读 `MaxLomGateway` 与 `readArrangementSnapshot`；`practice-ui.js` 已写 M1 的瀑布/49 键/实按层/循环预览/越界提示/最简控制（示范、手部、伴弹、反馈、预览、诊断、panic、角色循环）；纯逻辑与 VM 模拟 78/78 通过。**但 v8/v8ui/LiveAPI 的真实行为、界面绘制与交互均未在 Live 内验证**；设置持久化、轨道身份确认/待确认、主题适配、Live 原生参数外观、性能实测等 M2/M3 内容尚未实现或未验证。
+- Live 实测为 0 项通过：桌面锁定发生在设备加载前；不能宣称 `.amxd` 实际可加载、可发声或 UI 可见。`Developer` 为本次操作误加的 Places，需要解锁后清理。
+- 未在 Live 中确认 `v8 2 1 @embed 1` 参数语法、`live.thisdevice → init`、`[pcontrol]` 浮窗、`v8ui` mgraphics 中文字体、`LiveAPI.get_notes_extended` 返回形态（当前网关兼容 JSON 字符串/对象/Dict 风格但真实形态待实测）。
+- 性能数字 A06–A08 是 Node/VM 模拟对比，不是 Live 的 CPU/tick 抖动/帧耗时；Live 性能需在解锁后同一工程对比。
+- 功能范围：M0/M1 逻辑与界面代码已写；设置持久化（M3，含角色映射随 Set 保存/重开恢复）、轨道对象 ID 跨 Set 身份恢复与缺失提示、Live 原生 `live.*` 参数外观与主题、完整命中/早晚视觉反馈、真实音频/ASM49 验收尚未完成或未验证。
+- 评审发现的 CR-01～CR-11 均已修复并有离线回归；因 Live 复验未完成，评审文档中对应复选框保持未勾选，未改名为 `-done`。
 
-## 5. 如何继续 M0 实测（人工替代路径）
+## 6. 解锁后继续步骤
 
-1. 确认 macOS 桌面控制/辅助功能授权给 DSH 的 Computer Use 助手（或自己操作 Live）。
-2. 打开 `/Applications/Ableton Live 12 Suite.app`，新建 Set，建一条 MIDI 轨并加载音源。
-3. 从 Finder 把 `dist/YL-Practice.amxd` 拖到该 MIDI 轨设备链首位。
-4. 检查 Live 是否正常加载、Max 控制台是否无错误（右键设备标题栏 → Open Max Window）。
-5. 点击设备面板的圆点按钮打开「练琴窗」，确认浮窗可缩放、诊断数字在播放时更新；播放中改变 Live BPM / 循环区间观察数字与节拍。
-6. 用 ASM49 或测试键盘弹奏、发 CC/弯音，确认正常发声且浮窗 Note On/Off/CC 计数增加。
-7. 将观察结果、环境、耗时/刷新数据补填到上表，再进入 M1。
+1. 解锁 macOS；确认 Live 仍运行（原生 Add Folder 对话框/浏览器 `Developer` place 状态）。
+2. 在 Add Folder 对话框确认选中 `dist` → Open；或直接在浏览器选中 `dist` 下的 `YL-Practice.amxd` 加载到 `1 MIDI` 轨设备链首位。
+3. 查看 Max 控制台是否有加载报错；记录 v8/v8ui/LiveAPI 实际行为；逐步执行 V-M0-01～05、PERF 与 LIVE-02。
+4. 清理误加的 `Developer` place，并把实际结果补入 §4，再按 [review/AGENTS.md](../review/AGENTS.md) 勾选评审项与决定是否改名 `-done`。

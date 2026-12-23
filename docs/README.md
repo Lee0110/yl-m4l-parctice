@@ -1,14 +1,15 @@
 # YL 练琴（Max for Live 练琴设备）
 
-> 当前状态：**M0/M1 代码已接好，Live 内实测待授权执行**；纯逻辑、假 Live Set 的 VM 模拟与假 mgraphics 的 v8ui 点击模拟通过 83 条 Node 测试，`max-core.js` 已接 `PracticeEngine` 与只读 LOM 网关，`practice-ui.js` 已写 M1 瀑布/49 键/循环预览/最简控制界面，但**尚未在 Live 中加载运行**，界面未实测。功能范围与验收以 [PRD](./PRD.md) 为准，架构见 [design.md](./design.md)，实测记录见 [verification.md](./verification.md)。
+> 当前状态：**评审 2026-12-23-01 的 CR-01～CR-11 已修复，离线 108 条 Node 测试通过；Live 内实测尚未完成**。桌面控制授权已获准，但 Live 操作在把 `dist` 加入浏览器前被 macOS 锁屏中断（`SESSION_LOCKED`），设备尚未加载，界面/音源/真机均未验证。功能范围与验收以 [PRD](./PRD.md) 为准，架构见 [design.md](./design.md)，实测记录与阻塞见 [verification.md](./verification.md)。
 
 ## 构建与测试
 
 环境：Node.js 24+（仅用于构建/单测，设备运行不依赖 Node）。
 
 ```bash
-node tools/build.mjs          # 生成 build/YL-Practice.maxpat 和 dist/YL-Practice.amxd
-node --test test/*.test.js    # 83 条纯逻辑/假 LOM/胶水模拟/v8ui 点击模拟/产物结构测试
+npm test                      # 统一入口：先重建产物并写 build/manifest.json，再跑 108 条测试
+npm run build                 # 仅生成 build/YL-Practice.maxpat、dist/YL-Practice.amxd 与清单
+node --test test/*.test.js    # 仅跑测试（直接运行时产物哈希清单会提示过期产物）
 ```
 
 产物：
@@ -20,7 +21,7 @@ node --test test/*.test.js    # 83 条纯逻辑/假 LOM/胶水模拟/v8ui 点击
 
 - 主 patcher：`midiin → v8(engine + max-core) → midiout` 逐字节转发，含来源计数仲裁（方案 B：同音重叠时最后松开的来源才发 Note Off）。
 - 设备面板：标题、提示、圆点按钮；点击按钮经 `pcontrol` 打开浮动子 patcher「练琴窗」。
-- `max-core.js` v0.2：只读采集 Arrangement 谱面轨和 clips（每 200 ms）、角色映射、消费 LOM 拍位并驱动示范/伴弹调度与判定、状态文案。
+- `max-core.js`：只读采集活动 Arrangement 谱面轨和 clips（每 200 ms，PERF-01 按角色/静音/类型缩小读取范围），会话内角色只按轨道对象 ID 绑定；消费 LOM 拍位（Song `loop_length` 算右边界）并驱动示范/伴弹调度与判定；读取失败保留上次有效索引、持续失败暂停自动演奏；目标清单通过低频 `ylchart` 单独发送（PERF-03）。
 - 练琴窗（v8ui 自绘 M1）：瀑布与音块（左蓝/右橙/未分灰 + L/R 标识）、49 键 C2–C6、实按层与目标键描边、循环折返预览与多轮展开、越界方向/音名提示、最简控制（示范、手部、伴弹、反馈、预览 4/8/16、诊断、panic、轨道角色循环）。
 - 诊断：Max 控制台每约 2 秒输出 `[YL] M0 diag …`。
 
@@ -37,12 +38,12 @@ M0 的已知待验证项见 [verification.md](./verification.md) §3；在 M0 �
 
 - 手部策略与伴弹组合（5.5.2 表）、未分手隐藏计数
 - Arrangement clip 裁切/循环展开为只读目标索引，弹奏轨误设拒绝
-- 示范/伴弹调度：起止、和声顺序、暂停/停止/循环折返/定位、策略与谱面同步、与现场同音重叠保护
+- 示范/伴弹调度：起止、和声顺序、暂停/停止/恢复/定位、真实循环折返与手动定位区分、策略与谱面同步、与现场同音重叠保护；热路径按起音索引查找并缓存（PERF-02）
 - 命中/早晚/校准判定（按目标消耗、暂停/循环重置）
 - 练琴窗纯视图模型：49 键几何、瀑布音块、循环预览与折返线、越界提示
 - `PracticeEngine` 内存状态机将以上逻辑与来源计数仲裁编排在一起
 
-这些逻辑已由 `max-core.js` v0.2 与 `practice-ui.js` M1 代码接入，并在 Node VM 的假 Live Set 中跑通“配角色 → 播放 → 示范 → 现场命中”；但 **Live 加载、实际 LOM 读取、浮窗绘制/点击、音源发声与性能全部待实测**。设置持久化、轨道身份确认/缺失提示、Live 原生参数外观与主题适配、性能记录仍属 M3/后续范围，尚未实现。
+这些逻辑已由 `max-core.js` 与 `practice-ui.js` M1 代码接入，并在 Node VM 的假 Live Set 中跑通“配角色 → 播放 → 示范 → 现场命中”；但 **Live 加载、实际 LOM 读取、浮窗绘制/点击、音源发声与真机性能全部待实测**。离线性能对比（Node 模拟，不是 Live 数据）见 [verification.md](./verification.md) §3。设置持久化、轨道身份跨 Set 恢复/缺失提示、Live 原生参数外观与主题适配仍属 M3/后续范围，尚未实现。
 
 ## 规划中的范围（M1–M3）
 

@@ -5,6 +5,9 @@
  * 不包含任何 set / call 写操作；只调用 get / getstring / getcount 和只读的
  * Clip.get_notes_extended。
  *
+ * 评审 CR-09：get_notes_extended 调用或解析失败必须抛出，由快照层记录出错片段；
+ * 合法空结果（如 {"notes":[]}）才返回空数组。不得把失败伪装成“空谱面”。
+ *
  * 每次读取快照使用一个临时 API 缓存（beginRead/endRead），避免路径变化导致缓存陈旧，
  * 同时在一次读取内复用同一路径的 LiveAPI 对象。
  */
@@ -15,49 +18,46 @@ function toNum(v, fallback) {
   return isFinite(n) ? n : fallback;
 }
 
-function extractNotesFromValue(res) {
-  if (res === null || res === undefined) return [];
-  // 有些运行时直接返回 notes 数组
-  if (Array.isArray(res)) {
-    if (!res.length) return [];
-    // 若数组首项是对象或字典文本，优先解析
-    if (typeof res[0] === 'object' && res[0] !== null) {
-      if (Array.isArray(res[0].notes)) return res[0].notes;
-      return res;
-    }
-    if (typeof res[0] === 'string') {
-      try {
-        var parsedArr = JSON.parse(res[0]);
-        return extractNotesFromValue(parsedArr);
-      } catch (e) { /* not JSON */ }
-    }
-    return res;
-  }
+/*
+ * 严格解析 get_notes_extended 返回值：
+ *  - JSON 字符串 / 已经是对象 / 已经是 notes 数组 / Max Dict 风格 get('notes')
+ *  - null/undefined、非法 JSON、缺少 notes 的普通对象 → 抛出 Error
+ */
+function parseNotesResult(res) {
+  if (res === null || res === undefined) throw new Error('empty get_notes_extended result');
   if (typeof res === 'string') {
+    var parsed;
     try {
-      return extractNotesFromValue(JSON.parse(res));
-    } catch (e2) {
-      return [];
+      parsed = JSON.parse(res);
+    } catch (e) {
+      throw new Error('invalid get_notes_extended JSON');
     }
+    return parseNotesResult(parsed);
   }
+  if (Array.isArray(res)) return res.slice();
   if (typeof res === 'object') {
-    if (Array.isArray(res.notes)) return res.notes;
-    // Max Dict 风格对象（有 get 方法）
+    if (Array.isArray(res.notes)) return res.notes.slice();
     if (typeof res.get === 'function') {
-      try {
-        var n = res.get('notes');
-        if (n !== undefined && n !== null) return extractNotesFromValue(n);
-      } catch (e3) { /* ignore */ }
+      var n = res.get('notes');
+      if (n === undefined || n === null || n === res) throw new Error('notes missing in dict result');
+      return parseNotesResult(n);
     }
-    // 对象键为 "0","1",... 的数组形态
     var keys = Object.keys(res);
-    if (keys.length && keys[0] === '0') {
+    if (keys.length === 0) throw new Error('notes missing in empty object');
+    if (/^\d+$/.test(keys[0])) {
       var out = [];
-      for (var i = 0; i < keys.length; i++) if (res[String(i)]) out.push(res[String(i)]);
+      for (var i = 0; i < keys.length; i++) {
+        if (res[String(i)] !== undefined) out.push(res[String(i)]);
+      }
       return out;
     }
   }
-  return [];
+  throw new Error('invalid get_notes_extended result');
+}
+
+// 兼容旧导出名：现在是严格解析，非法输入会抛错
+function extractNotesFromValue(res) {
+  return parseNotesResult(res);
 }
 
 function MaxLomGateway(LiveAPICtor) {
@@ -116,7 +116,6 @@ MaxLomGateway.prototype.getOwnTrackPath = function () {
   var p = '';
   if (api.unquotedpath) p = String(api.unquotedpath);
   else if (api.path) p = String(api.path);
-  // 去掉 LiveAPI.path 可能带的引号
   if (p.length >= 2 && p.charAt(0) === '"' && p.charAt(p.length - 1) === '"') {
     p = p.slice(1, -1);
   }
@@ -130,14 +129,16 @@ MaxLomGateway.prototype.getNotes = function (clipPath) {
   try {
     res = api.call('get_notes_extended', 0, 128, 0, 1000000);
   } catch (e) {
-    this.lastError = String(e);
-    return [];
+    this.lastError = 'get_notes_extended failed: ' + String((e && e.message) || e);
+    throw new Error(this.lastError);
   }
   try {
-    return extractNotesFromValue(res);
+    var notes = parseNotesResult(res);
+    this.lastError = '';
+    return notes;
   } catch (e2) {
-    this.lastError = String(e2);
-    return [];
+    this.lastError = 'parse notes failed: ' + String((e2 && e2.message) || e2);
+    throw new Error(this.lastError);
   }
 };
 
@@ -145,5 +146,6 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     MaxLomGateway: MaxLomGateway,
     extractNotesFromValue: extractNotesFromValue,
+    parseNotesResult: parseNotesResult,
   };
 }

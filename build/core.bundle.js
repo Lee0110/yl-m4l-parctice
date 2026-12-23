@@ -167,11 +167,13 @@ function arbKey(channel, pitch) {
 /*
  * 现场输入与设备示范音的松音仲裁（PRD v0.2 方案 B）。
  *
- * 对每个 (channel, pitch) 分别计数：
- *  - live: 现场实际按住来源数（Note On vel>0 计增；Note Off / vel0 Note On 计减）
- *  - demo: 设备当前生成的示范按住来源数
- * 只有两边都归零时才向 midiout 发一次 Note Off；否则暂缓。
- * 非重叠时现场 Note Off 原样即时转发。panic 对所有含 demo 的键发 Note Off 并清空计数。
+ * 对每个 (channel, pitch)：
+ *  - liveHeld: 现场输入是否仍按住（Note On vel>0 置真；Note Off / vel0 Note On 置假）
+ *  - demo: 设备当前生成的示范按住来源数（多条示范同音分别计数）
+ * 只有 demo 归零且现场不再按住时才向 midiout 发一次 Note Off；否则暂缓。
+ * 纯现场输入（无示范重叠）时每条现场释放消息按原始字节/力度转发，
+ * 现场同音重复按下再松开也不会被吞；仅与示范重叠时暂缓现场 Note Off。
+ * panic 对所有含 demo 的键发 Note Off 并清空计数。
  */
 class MidiArbiter {
   constructor() {
@@ -186,14 +188,14 @@ class MidiArbiter {
     const k = arbKey(channel, pitch);
     let e = this.byKey.get(k);
     if (!e) {
-      e = { channel: channel & 0x0F, pitch: pitch & 0x7F, live: 0, demo: 0 };
+      e = { channel: channel & 0x0F, pitch: pitch & 0x7F, liveHeld: false, demo: 0 };
       this.byKey.set(k, e);
     }
     return e;
   }
 
   _cleanup(channel, pitch, e) {
-    if (e.live <= 0 && e.demo <= 0) {
+    if (!e.liveHeld && e.demo <= 0) {
       this.byKey.delete(arbKey(channel, pitch));
     }
   }
@@ -201,7 +203,7 @@ class MidiArbiter {
   // 现场 Note On（velocity > 0）。返回需要转发的原始字节数组。
   liveNoteOn(channel, pitch, velocity, rawBytes) {
     const e = this._ensure(channel, pitch);
-    e.live += 1;
+    e.liveHeld = true;
     return rawBytes ? rawBytes.slice() : [0x90 | (channel & 0x0F), pitch & 0x7F, velocity & 0x7F];
   }
 
@@ -209,8 +211,8 @@ class MidiArbiter {
   liveNoteRelease(channel, pitch, rawBytes) {
     const e = this._get(channel, pitch);
     if (!e) return rawBytes ? rawBytes.slice() : [];
-    if (e.live > 0) e.live -= 1;
-    if (e.live === 0 && e.demo === 0) {
+    e.liveHeld = false;
+    if (e.demo === 0) {
       const out = rawBytes ? rawBytes.slice() : [0x80 | (channel & 0x0F), pitch & 0x7F, 0];
       this._cleanup(channel, pitch, e);
       return out;
@@ -231,7 +233,7 @@ class MidiArbiter {
     const e = this._get(channel, pitch);
     if (!e || e.demo <= 0) return [];
     e.demo -= 1;
-    if (e.live === 0 && e.demo === 0) {
+    if (!e.liveHeld && e.demo === 0) {
       this._cleanup(channel, pitch, e);
       return [0x80 | (channel & 0x0F), pitch & 0x7F, 0];
     }
@@ -254,7 +256,7 @@ class MidiArbiter {
   getLivePitches() {
     const set = new Set();
     this.byKey.forEach(function (e) {
-      if (e.live > 0) set.add(e.pitch);
+      if (e.liveHeld) set.add(e.pitch);
     });
     return Array.from(set).sort(function (a, b) { return a - b; });
   }
@@ -269,7 +271,7 @@ class MidiArbiter {
 
   getCounts(channel, pitch) {
     const e = this._get(channel, pitch);
-    return e ? { live: e.live, demo: e.demo } : { live: 0, demo: 0 };
+    return e ? { live: e.liveHeld ? 1 : 0, demo: e.demo } : { live: 0, demo: 0 };
   }
 }
 
@@ -698,8 +700,10 @@ if (typeof module !== 'undefined' && module.exports) {
  * 负责：
  *  - 正常前进时按目标 onset 触发、到 endBeat 释放
  *  - 策略/角色切换、谱面同步时释放不再允许或已变化的活动示范音
- *  - 播放开始/暂停/停止/循环折返/定位时的释放与“不追补、不重触发长音”
+ *  - 播放开始/暂停/停止/Arrangement loop 折返/定位时的释放与“不追补、不重触发长音”
  *  - 所有生成/释放都经 MidiArbiter，遵守方案 B 来源计数
+ *
+ * 性能：目标数组按引用缓存排序索引；每 tick 用二分定位起音区间，不再全量建 Map/扫描。
  */
 
 var SCHED_EPS = 1e-9;
@@ -713,6 +717,14 @@ function schedBool(v) {
   return v === true || v === 1 || v === '1';
 }
 
+function schedIsArrangementLoop(transport) {
+  if (!transport || !schedBool(transport.loop)) return null;
+  var start = schedNum(transport.loopStart, NaN);
+  var end = schedNum(transport.loopEnd, NaN);
+  if (!isFinite(start) || !isFinite(end) || !(end - start > SCHED_EPS)) return null;
+  return { start: start, end: end };
+}
+
 function DemoScheduler(arbiter, options) {
   options = options || {};
   this.arbiter = arbiter;
@@ -722,6 +734,12 @@ function DemoScheduler(arbiter, options) {
   this.prevWallMs = null;
   this.wasPlaying = false;
   this.hasSample = false;
+
+  // 目标缓存（按 targets 数组引用失效）
+  this._targetsRef = null;
+  this._sorted = [];
+  this._targetIndex = null; // id -> target，仅活动声部非空时按需构建
+
   this.stats = {
     triggered: 0,
     released: 0,
@@ -731,6 +749,43 @@ function DemoScheduler(arbiter, options) {
     locates: 0,
   };
 }
+
+DemoScheduler.prototype._prepareTargets = function (targets) {
+  if (this._targetsRef === targets) return;
+  this._targetsRef = targets;
+  this._targetIndex = null;
+  var arr = targets.slice();
+  arr.sort(function (a, b) {
+    if (!a || !b) return 0;
+    if (a.onsetBeat !== b.onsetBeat) return a.onsetBeat - b.onsetBeat;
+    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+    var ai = String(a.id), bi = String(b.id);
+    return ai < bi ? -1 : (ai > bi ? 1 : 0);
+  });
+  this._sorted = arr;
+};
+
+DemoScheduler.prototype._getTargetIndex = function () {
+  if (this._targetIndex) return this._targetIndex;
+  var map = new Map();
+  for (var i = 0; i < this._sorted.length; i++) {
+    var t = this._sorted[i];
+    if (t) map.set(t.id, t);
+  }
+  this._targetIndex = map;
+  return map;
+};
+
+DemoScheduler.prototype._lowerBound = function (onsetBeat) {
+  var a = this._sorted;
+  var lo = 0, hi = a.length;
+  while (lo < hi) {
+    var mid = (lo + hi) >> 1;
+    if (a[mid].onsetBeat < onsetBeat - 1e-12) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
 
 DemoScheduler.prototype._releaseVoice = function (voice, out, events, reason) {
   if (!this.active.has(voice.targetId)) return;
@@ -792,7 +847,9 @@ DemoScheduler.prototype._trigger = function (target, out, events, nowBeat, skipE
  *  - 仅时值变化且 id/音高/起音一致 → 更新结束拍；若已过新结束拍则释放
  *  - 新目标不追补已经越过的起音（不在这里触发）
  */
-DemoScheduler.prototype._syncActive = function (targetsById, allowedRoleSet, beat, out, events) {
+DemoScheduler.prototype._syncActive = function (allowedRoleSet, beat, out, events) {
+  if (this.active.size === 0) return;
+  var targetsById = this._getTargetIndex();
   var voices = Array.from(this.active.values());
   for (var i = 0; i < voices.length; i++) {
     var v = voices[i];
@@ -813,10 +870,10 @@ DemoScheduler.prototype._syncActive = function (targetsById, allowedRoleSet, bea
 
 /*
  * 处理一次轮询。
- * transport: { beat, bpm, playing, wallMs }
- * targets:   当前只读目标索引（数组，按 onsetBeat 排序）
- * allowedRoles: 允许设备自动演奏的角色数组（策略的 autoRoles）
- * 返回 { bytes: [midi bytes...], events: [...] }
+ * transport: { beat, bpm, playing, wallMs, loop, loopStart, loopEnd }
+ * targets:   当前只读目标索引（数组）
+ * allowedRoles: 允许设备自动演奏的角色数组（策略的 autoRoles；空数组=停止自动演奏）
+ * 返回 { bytes: [midi bytes...], events: [...], discontinuity, jumpKind }
  */
 DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
   var out = [];
@@ -829,16 +886,7 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
   targets = targets || [];
   allowedRoles = allowedRoles || [];
 
-  var allowedRoleSet = {};
-  for (var r = 0; r < allowedRoles.length; r++) allowedRoleSet[allowedRoles[r]] = true;
-
-  var targetsById = new Map();
-  for (var i = 0; i < targets.length; i++) {
-    var t = targets[i];
-    if (t) targetsById.set(t.id, t);
-  }
-
-  // 停止/暂停：释放全部示范活动音，现场输入由 core 继续转发
+  // 停止/暂停：释放全部示范活动音，现场输入由 core 继续转发；不触碰目标索引
   if (!playing) {
     if (this.wasPlaying || this.active.size > 0) {
       this._releaseAll(out, events, 'stop');
@@ -850,47 +898,87 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
     return { bytes: out, events: events, discontinuity: false, jumpKind: null };
   }
 
-  // 先按最新策略/谱面释放不再允许或已变化的示范音
-  this._syncActive(targetsById, allowedRoleSet, beat, out, events);
+  this._prepareTargets(targets);
 
+  var allowedRoleSet = {};
+  for (var r = 0; r < allowedRoles.length; r++) allowedRoleSet[allowedRoles[r]] = true;
+
+  // 先按最新策略/谱面释放不再允许或已变化的示范音
+  this._syncActive(allowedRoleSet, beat, out, events);
+
+  var loop = schedIsArrangementLoop(transport);
   var discontinuity = false;
-  var jumpKind = 'start';
+  var jumpKind = null;
   var lowerBound = beat;
+  var upperBound = beat;
   var expectedAdvance = 0;
 
-  if (!this.hasSample || !this.wasPlaying) {
-    // 设备首次看到播放，或从停止/暂停恢复：从当前位置（含恰好等于位置）的下一个起音开始
-    lowerBound = (this.prevBeat !== null) ? this.prevBeat : beat;
+  if (!this.hasSample) {
+    // 设备首次看到播放：只允许恰好位于当前位置的起音
     discontinuity = true;
-    jumpKind = this.wasPlaying ? 'resume' : 'start';
+    jumpKind = 'start';
+    lowerBound = beat;
+    if (this.active.size > 0) this._releaseAll(out, events, 'start');
+  } else if (!this.wasPlaying) {
+    // 从停止/暂停恢复：区分原位恢复与换位置起播
+    expectedAdvance = Math.max(0, wallMs - (this.prevWallMs === null ? wallMs : this.prevWallMs)) * bpm / 60000;
+    discontinuity = true;
+    jumpKind = 'resume';
+    if (this.prevBeat !== null && Math.abs(beat - this.prevBeat) <= expectedAdvance + 0.02) {
+      // 位置基本未变：原位恢复，含恰好等于暂停位置的起音
+      lowerBound = this.prevBeat;
+    } else {
+      // 停止期间被定位/换位置，或失联后重同步：以实际起播位置为准，不追补旧的过去起音
+      lowerBound = beat - expectedAdvance - 1e-6;
+      if (this.prevBeat === null) lowerBound = beat;
+    }
     if (this.active.size > 0) this._releaseAll(out, events, 'resume');
   } else {
     expectedAdvance = Math.max(0, wallMs - this.prevWallMs) * bpm / 60000;
     var delta = beat - this.prevBeat;
-    if (delta < -1e-9) {
-      // 向后跳：Arrangement loop 折返或向后定位；均先释放上一轮全部示范音
+    var wrapTolerance = Math.max(expectedAdvance * 1.5 + 0.06, 0.06);
+    var isWrap = delta < -1e-9 && loop !== null
+      && this.prevBeat >= loop.start - SCHED_EPS && this.prevBeat <= loop.end + 0.001
+      && this.prevBeat >= loop.end - wrapTolerance
+      && beat >= loop.start - 1e-6 && beat <= loop.start + wrapTolerance;
+
+    if (isWrap) {
+      // 真实 Arrangement loop 折返：释放上一轮全部示范音，再从循环左边界处理到当前拍位
       discontinuity = true;
       jumpKind = 'wrap';
-      if (delta < -0.25) this.stats.wraps++;
-      lowerBound = beat - expectedAdvance - 1e-6;
+      this.stats.wraps++;
+      lowerBound = loop.start;
+      upperBound = beat;
       this._releaseAll(out, events, 'wrap');
+    } else if (delta < -1e-9) {
+      // 非折返的后退（关闭循环时向后定位/跳转）：释放全部，不追补
+      discontinuity = true;
+      jumpKind = 'locate';
+      this.stats.locates++;
+      lowerBound = beat;
+      this._releaseAll(out, events, 'locate');
     } else if (delta > expectedAdvance * 1.5 + 0.05) {
       // 播放中向前定位/跳转：释放全部活动音，不追补已越过的起音
       discontinuity = true;
       jumpKind = 'locate';
       this.stats.locates++;
-      lowerBound = beat - expectedAdvance - 1e-6;
+      lowerBound = beat;
       this._releaseAll(out, events, 'locate');
     }
   }
 
   if (discontinuity) {
     this.stats.discontinuities++;
-    // 区间 [lowerBound, beat] 内、且尚未结束的起音触发（同一时刻按索引顺序）
-    for (var k = 0; k < targets.length; k++) {
-      var tg = targets[k];
-      if (!tg || !allowedRoleSet[tg.role]) continue;
-      if (tg.onsetBeat < lowerBound - 1e-6 || tg.onsetBeat > beat + 1e-6) continue;
+    // 区间 [lowerBound, upperBound] 内、且尚未结束的起音触发（按排序索引）
+    var startI = this._lowerBound(lowerBound - 1e-6);
+    for (var k = startI; k < this._sorted.length; k++) {
+      var tg = this._sorted[k];
+      if (!tg) continue;
+      if (tg.onsetBeat > upperBound + 1e-6) break;
+      if (!allowedRoleSet[tg.role]) continue;
+      if (tg.onsetBeat < lowerBound - 1e-6) continue;
+      // 循环有效区为 [loopStart, loopEnd)；折返时不处理循环右边界及之外的起音
+      if (jumpKind === 'wrap' && loop && tg.onsetBeat >= loop.end - SCHED_EPS) continue;
       if (tg.endBeat <= beat + SCHED_EPS) {
         this.stats.skippedShort++;
         continue;
@@ -905,11 +993,14 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
         due.push({ kind: 'release', beat: v.endBeat, voice: v, order: 0 });
       }
     });
-    for (var k2 = 0; k2 < targets.length; k2++) {
-      var tgt = targets[k2];
-      if (!tgt || !allowedRoleSet[tgt.role]) continue;
+    var startN = this._lowerBound(this.prevBeat);
+    for (var k2 = startN; k2 < this._sorted.length; k2++) {
+      var tgt = this._sorted[k2];
+      if (!tgt) continue;
+      if (tgt.onsetBeat > beat + SCHED_EPS) break;
       if (tgt.onsetBeat <= this.prevBeat + SCHED_EPS) continue;
-      if (tgt.onsetBeat > beat + SCHED_EPS) continue;
+      if (!allowedRoleSet[tgt.role]) continue;
+      if (loop && tgt.onsetBeat >= loop.end - SCHED_EPS) continue; // 循环右边界开区间
       due.push({ kind: 'onset', beat: tgt.onsetBeat, target: tgt, order: 1 });
     }
     due.sort(function (a, b) {
@@ -935,11 +1026,13 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
       }
     }
     // 若某个起音后的目标在同一次轮询内已经结束（极短音或大 tick 间隔），立即释放
-    var ended = [];
-    this.active.forEach(function (v2) {
-      if (v2.endBeat <= beat + SCHED_EPS) ended.push(v2);
-    });
-    for (var e = 0; e < ended.length; e++) this._releaseVoice(ended[e], out, events, 'end');
+    if (this.active.size > 0) {
+      var ended = [];
+      this.active.forEach(function (v2) {
+        if (v2.endBeat <= beat + SCHED_EPS) ended.push(v2);
+      });
+      for (var e = 0; e < ended.length; e++) this._releaseVoice(ended[e], out, events, 'end');
+    }
   }
 
   this.prevBeat = beat;
@@ -954,11 +1047,23 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
   };
 };
 
-// 释放全部示范活动音（用于禁用设备/panic 前；不改变 transport 跟踪状态）
+// 释放全部示范活动音（用于 panic/策略停止；不改变 transport 跟踪状态）
 DemoScheduler.prototype.releaseAllNow = function (reason) {
   var out = [];
   var events = [];
   this._releaseAll(out, events, reason || 'manual');
+  return { bytes: out, events: events };
+};
+
+// Transport 失效：释放全部示范音并丢弃播放位置连续性；恢复后从当前位置起音，不追补失联期间事件
+DemoScheduler.prototype.transportLost = function (reason) {
+  var out = [];
+  var events = [];
+  this._releaseAll(out, events, reason || 'transport_lost');
+  this.prevBeat = null;
+  this.prevWallMs = null;
+  this.wasPlaying = false;
+  this.hasSample = true;
   return { bytes: out, events: events };
 };
 
@@ -1111,6 +1216,8 @@ function PracticeEngine(options) {
   this.transport = { beat: 0, bpm: 120, playing: false, wallMs: 0, loop: false, loopStart: 0, loopEnd: 0 };
   this.receivedLive = false;
   this.lastJudgment = { kind: 'none' };
+  this.autoSuspended = false;
+  this.suspendReason = '';
   this.stats = {
     liveNoteOn: 0,
     liveNoteOff: 0,
@@ -1121,6 +1228,7 @@ function PracticeEngine(options) {
     hits: 0,
     early: 0,
     late: 0,
+    suspended: 0,
   };
 }
 
@@ -1177,7 +1285,9 @@ PracticeEngine.prototype.tick = function (transport) {
     loopStart: Number(tr.loopStart) || 0,
     loopEnd: Number(tr.loopEnd) || 0,
   };
-  var res = this.scheduler.update(this.transport, this.index.targets, this.policy.autoRoles);
+  // 谱面读取持续失败等导致自动演奏暂停时，仍跟踪 transport 但不生成新示范音
+  var roles = this.autoSuspended ? [] : this.policy.autoRoles;
+  var res = this.scheduler.update(this.transport, this.index.targets, roles);
   if (res.discontinuity || !this.transport.playing) {
     this.judge.reset();
     this.lastJudgment = { kind: 'none' };
@@ -1226,9 +1336,24 @@ PracticeEngine.prototype.handleLiveBytes = function (bytes) {
 };
 
 PracticeEngine.prototype._evaluateLiveAttack = function (ev) {
-  if (!this.settings.feedbackOn || !this.transport.playing) {
+  if (!this.settings.feedbackOn || !this.transport.playing || this.autoSuspended) {
     this.lastJudgment = { kind: 'none' };
     return;
+  }
+  // 有效判定候选受 Arrangement loop 左闭右开区间约束（评审 CR-11）
+  var tr = this.transport;
+  var loopOn = !!tr.loop && tr.loopEnd - tr.loopStart > 1e-9;
+  var candidates = [];
+  for (var i = 0; i < this.visibleTargets.length; i++) {
+    var t = this.visibleTargets[i];
+    if (loopOn) {
+      if (tr.beat >= tr.loopStart - 1e-9) {
+        if (!(t.onsetBeat >= tr.loopStart - 1e-9 && t.onsetBeat < tr.loopEnd - 1e-9)) continue;
+      } else if (t.onsetBeat >= tr.loopEnd - 1e-9) {
+        continue; // 播放头在循环前：循环右边界及之后的目标在本轮不会播放
+      }
+    }
+    candidates.push(t);
   }
   var result = this.judge.evaluate({
     pitch: ev.note,
@@ -1237,7 +1362,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev) {
     hitMs: this.settings.hitMs,
     earlyLateMs: this.settings.earlyLateMs,
     calibrationMs: this.settings.calibrationMs,
-    targets: this.visibleTargets,
+    targets: candidates,
     playing: true,
   });
   this.lastJudgment = result;
@@ -1246,8 +1371,43 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev) {
   else if (result.kind === 'late') this.stats.late++;
 };
 
+// Transport 失联：释放示范活动音并丢弃位置连续性；现场输入不影响，恢复后不追补（CR-03）
+PracticeEngine.prototype.transportLost = function (reason) {
+  var res = this.scheduler.transportLost(reason || 'transport_lost');
+  this.judge.reset();
+  this.lastJudgment = { kind: 'none' };
+  for (var i = 0; i < res.events.length; i++) {
+    if (res.events[i].type === 'off') this.stats.demoOff++;
+  }
+  return res.bytes;
+};
+
+// 谱面持续不可用时停止自动演奏（释放示范、保护现场按住的音），恢复后显式恢复（CR-09）
+PracticeEngine.prototype.suspendAutomation = function (reason) {
+  if (this.autoSuspended) return [];
+  this.autoSuspended = true;
+  this.suspendReason = reason || 'suspended';
+  this.stats.suspended++;
+  var res = this.scheduler.releaseAllNow(this.suspendReason);
+  this.judge.reset();
+  this.lastJudgment = { kind: 'none' };
+  for (var i = 0; i < res.events.length; i++) {
+    if (res.events[i].type === 'off') this.stats.demoOff++;
+  }
+  return res.bytes;
+};
+
+PracticeEngine.prototype.resumeAutomation = function () {
+  if (!this.autoSuspended) return;
+  this.autoSuspended = false;
+  this.suspendReason = '';
+  this.judge.reset();
+};
+
 // panic：停止全部示范并清亮键；不影响 Live 播放与后续现场转发
 PracticeEngine.prototype.panic = function () {
+  // “停止示范并清亮键”：同时关闭示范与伴弹，直到用户主动重新打开（评审 CR-07）
+  this.setSettings({ demoOn: false, accompanyOn: false });
   this.scheduler.clearActive();
   this.judge.reset();
   this.lastJudgment = { kind: 'none' };
@@ -1599,14 +1759,21 @@ if (typeof module !== 'undefined' && module.exports) {
  * LOM → Arrangement 快照的只读适配层（纯逻辑）。
  *
  * 通过一个最小网关接口读取 Live，不直接依赖 LiveAPI，便于 Node 用假网关单测：
- *   gateway.getCount(path, child)       → number        子对象数量
+ *   gateway.getCount(path, child)       → number        子对象数量（失败应抛错）
  *   gateway.getNumber(path, prop)       → number        数值/bool 属性
  *   gateway.getString(path, prop)       → string        字符串属性
- *   gateway.getNotes(clipPath)          → note 字典数组（LOM get_notes_extended 解析后）
+ *   gateway.getNotes(clipPath)          → note[]        音符数组；调用/解析失败必须抛错
  *   gateway.getObjectId(path)           → string|number|null 当前对象 id（仅作本次会话内身份）
  *   gateway.getOwnTrackPath()           → string        设备所在弹奏轨的路径
  *
- * 本模块只读，不调用任何 setter / 写入函数。
+ * 错误处理（评审 CR-09）：
+ *  - 区分成功（complete=true，允许合法空谱）、部分失败与整体失败
+ *  - readErrors 记录出错的 path / scope / 轨道或片段标识，不把读取失败当成空谱
+ *  - 只读，不调用任何 setter / 写入函数
+ *
+ * 性能（评审 PERF-01）：
+ *  - 只有角色为 left / right / unsplit 的轨道才枚举 clips；
+ *  - 片段为静音或非 MIDI 时不读取音符；不参与轨道/伴奏轨不产生 get_notes_extended 调用。
  */
 
 function toFiniteNumber(v, fallback) {
@@ -1624,8 +1791,7 @@ function toBoolNumber(v) {
 
 function gatewayNum(gateway, path, prop, fallback) {
   try {
-    var v = gateway.getNumber(path, prop);
-    return toFiniteNumber(v, fallback !== undefined ? fallback : 0);
+    return toFiniteNumber(gateway.getNumber(path, prop), fallback !== undefined ? fallback : 0);
   } catch (e) {
     return fallback !== undefined ? fallback : 0;
   }
@@ -1650,32 +1816,29 @@ function gatewayStr(gateway, path, prop, fallback) {
   }
 }
 
+/*
+ * 会话内角色映射只认唯一对象 ID（track.key），绝不回退到名称或索引（评审 CR-06）。
+ * roles 为 function 时由调用方显式解析（测试/特殊场景）；对象映射只在 roles[track.key] 查找。
+ * 跨 Set 的身份恢复/缺失提示属于 M3，不在这里用名称或索引冒充 ID。
+ */
 function resolveRole(roles, info) {
   if (!roles) return 'none';
   if (typeof roles === 'function') {
     var r = roles(info);
     return (r === 'left' || r === 'right' || r === 'unsplit') ? r : 'none';
   }
-  var candidates = [info.key, info.name, String(info.index)];
-  for (var i = 0; i < candidates.length; i++) {
-    var k = candidates[i];
-    if (k !== undefined && k !== null && Object.prototype.hasOwnProperty.call(roles, k)) {
-      var v = roles[k];
-      if (v === 'left' || v === 'right' || v === 'unsplit') return v;
-      return 'none';
-    }
+  var key = info && info.key;
+  if (key === undefined || key === null) return 'none';
+  if (Object.prototype.hasOwnProperty.call(roles, key)) {
+    var v = roles[key];
+    if (v === 'left' || v === 'right' || v === 'unsplit') return v;
   }
   return 'none';
 }
 
 function readClipNotes(gateway, clipPath) {
-  var notes;
-  try {
-    notes = gateway.getNotes(clipPath);
-  } catch (e) {
-    notes = [];
-  }
-  if (!Array.isArray(notes)) notes = [];
+  var notes = gateway.getNotes(clipPath); // 失败必须抛错，由调用方记录
+  if (!Array.isArray(notes)) throw new Error('gateway.getNotes returned non-array');
   var out = [];
   for (var i = 0; i < notes.length; i++) {
     var n = notes[i];
@@ -1697,20 +1860,29 @@ function readClipNotes(gateway, clipPath) {
 
 /*
  * 读取当前 Live Set 的只读谱面快照。
- * roles: 角色映射（函数 trackInfo→role，或以 track.key / track.name / track.index 为键的对象）
- * 返回 { tracks: [ ... ], readErrors: [...] }
+ * roles: 以会话对象 ID（track.key）为键的角色映射，或显式函数（测试用）。
+ * 返回 { tracks, readErrors, complete, counts }
  */
 function readArrangementSnapshot(gateway, roles) {
-  var snapshot = { tracks: [], readErrors: [] };
+  var readErrors = [];
+  var snapshot = {
+    tracks: [], readErrors: readErrors, complete: false,
+    counts: { tracks: 0, activeTracks: 0, skippedInactiveTracks: 0, clips: 0, notesReads: 0, notesSkippedMuted: 0, notesSkippedNonMidi: 0 },
+  };
   var trackCount = 0;
   try {
     trackCount = toFiniteNumber(gateway.getCount('live_set', 'tracks'), 0);
   } catch (e) {
-    snapshot.readErrors.push('tracks count: ' + String(e));
+    readErrors.push({ path: 'live_set', scope: 'tracks', error: String((e && e.message) || e) });
     return snapshot;
   }
+  snapshot.counts.tracks = trackCount;
   var ownPath = '';
   try { ownPath = String(gateway.getOwnTrackPath() || ''); } catch (e2) { ownPath = ''; }
+  var ownId = null;
+  if (ownPath) {
+    try { ownId = gateway.getObjectId(ownPath); } catch (e2b) { ownId = null; }
+  }
 
   for (var ti = 0; ti < trackCount; ti++) {
     var tpath = 'live_set tracks ' + ti;
@@ -1723,14 +1895,7 @@ function readArrangementSnapshot(gateway, roles) {
       name: gatewayStr(gateway, tpath, 'name', 'Track ' + (ti + 1)),
     };
     var role = resolveRole(roles, info);
-    var isPlayingTrack = ownPath && (tpath === ownPath);
-    if (!isPlayingTrack && trackId !== null && trackId !== undefined) {
-      // 也允许通过 id 判断（路径在轨道增删时会变，但同一次读取内 ownPath 是最新的）
-      try {
-        var ownId = gateway.getObjectId(ownPath);
-        if (ownId !== null && ownId !== undefined && String(ownId) === String(trackId)) isPlayingTrack = true;
-      } catch (e4) { /* ignore */ }
-    }
+    var isPlayingTrack = ownPath && (tpath === ownPath || (ownId !== null && ownId !== undefined && trackId !== null && trackId !== undefined && String(ownId) === String(trackId)));
 
     var track = {
       key: info.key,
@@ -1741,11 +1906,23 @@ function readArrangementSnapshot(gateway, roles) {
       clips: [],
     };
 
+    var activeRole = (role === 'left' || role === 'right' || role === 'unsplit');
+    if (!activeRole) {
+      // 不参与/未配置的轨道：不枚举 clips、不读取音符（PERF-01）
+      snapshot.counts.skippedInactiveTracks++;
+      snapshot.tracks.push(track);
+      continue;
+    }
+    snapshot.counts.activeTracks++;
+
     var clipCount = 0;
     try {
       clipCount = toFiniteNumber(gateway.getCount(tpath, 'arrangement_clips'), 0);
     } catch (e5) {
-      snapshot.readErrors.push(tpath + ' clips count: ' + String(e5));
+      readErrors.push({
+        path: tpath, scope: 'arrangement_clips', trackIndex: ti, trackKey: track.key, trackName: track.name,
+        error: String((e5 && e5.message) || e5),
+      });
       clipCount = 0;
     }
     for (var ci = 0; ci < clipCount; ci++) {
@@ -1753,10 +1930,11 @@ function readArrangementSnapshot(gateway, roles) {
       var clipId = null;
       try { clipId = gateway.getObjectId(cpath); } catch (e6) { clipId = null; }
       var isMidi = gatewayBool(gateway, cpath, 'is_midi_clip', 1);
+      var muted = gatewayBool(gateway, cpath, 'muted', 0);
       var clip = {
-        key: (clipId !== null && clipId !== undefined) ? String(clipId) : (cpath),
+        key: (clipId !== null && clipId !== undefined) ? String(clipId) : cpath,
         is_midi_clip: isMidi,
-        muted: gatewayBool(gateway, cpath, 'muted', 0),
+        muted: muted,
         start_time: gatewayNum(gateway, cpath, 'start_time', 0),
         end_time: gatewayNum(gateway, cpath, 'end_time', 0),
         start_marker: gatewayNum(gateway, cpath, 'start_marker', 0),
@@ -1766,17 +1944,29 @@ function readArrangementSnapshot(gateway, roles) {
         loop_end: gatewayNum(gateway, cpath, 'loop_end', 0),
         notes: [],
       };
-      if (isMidi) {
+      snapshot.counts.clips++;
+      if (!isMidi) {
+        snapshot.counts.notesSkippedNonMidi++;
+      } else if (muted) {
+        snapshot.counts.notesSkippedMuted++;
+      } else {
         try {
+          snapshot.counts.notesReads++;
           clip.notes = readClipNotes(gateway, cpath);
         } catch (e7) {
-          snapshot.readErrors.push(cpath + ' notes: ' + String(e7));
+          var emsg = String((e7 && e7.message) || e7);
+          clip.notesError = emsg;
+          readErrors.push({
+            path: cpath, scope: 'notes', trackIndex: ti, trackKey: track.key, trackName: track.name,
+            clipIndex: ci, clipKey: clip.key, error: emsg,
+          });
         }
       }
       track.clips.push(clip);
     }
     snapshot.tracks.push(track);
   }
+  snapshot.complete = readErrors.length === 0;
   return snapshot;
 }
 
@@ -1798,6 +1988,9 @@ if (typeof module !== 'undefined' && module.exports) {
  * 不包含任何 set / call 写操作；只调用 get / getstring / getcount 和只读的
  * Clip.get_notes_extended。
  *
+ * 评审 CR-09：get_notes_extended 调用或解析失败必须抛出，由快照层记录出错片段；
+ * 合法空结果（如 {"notes":[]}）才返回空数组。不得把失败伪装成“空谱面”。
+ *
  * 每次读取快照使用一个临时 API 缓存（beginRead/endRead），避免路径变化导致缓存陈旧，
  * 同时在一次读取内复用同一路径的 LiveAPI 对象。
  */
@@ -1808,49 +2001,46 @@ function toNum(v, fallback) {
   return isFinite(n) ? n : fallback;
 }
 
-function extractNotesFromValue(res) {
-  if (res === null || res === undefined) return [];
-  // 有些运行时直接返回 notes 数组
-  if (Array.isArray(res)) {
-    if (!res.length) return [];
-    // 若数组首项是对象或字典文本，优先解析
-    if (typeof res[0] === 'object' && res[0] !== null) {
-      if (Array.isArray(res[0].notes)) return res[0].notes;
-      return res;
-    }
-    if (typeof res[0] === 'string') {
-      try {
-        var parsedArr = JSON.parse(res[0]);
-        return extractNotesFromValue(parsedArr);
-      } catch (e) { /* not JSON */ }
-    }
-    return res;
-  }
+/*
+ * 严格解析 get_notes_extended 返回值：
+ *  - JSON 字符串 / 已经是对象 / 已经是 notes 数组 / Max Dict 风格 get('notes')
+ *  - null/undefined、非法 JSON、缺少 notes 的普通对象 → 抛出 Error
+ */
+function parseNotesResult(res) {
+  if (res === null || res === undefined) throw new Error('empty get_notes_extended result');
   if (typeof res === 'string') {
+    var parsed;
     try {
-      return extractNotesFromValue(JSON.parse(res));
-    } catch (e2) {
-      return [];
+      parsed = JSON.parse(res);
+    } catch (e) {
+      throw new Error('invalid get_notes_extended JSON');
     }
+    return parseNotesResult(parsed);
   }
+  if (Array.isArray(res)) return res.slice();
   if (typeof res === 'object') {
-    if (Array.isArray(res.notes)) return res.notes;
-    // Max Dict 风格对象（有 get 方法）
+    if (Array.isArray(res.notes)) return res.notes.slice();
     if (typeof res.get === 'function') {
-      try {
-        var n = res.get('notes');
-        if (n !== undefined && n !== null) return extractNotesFromValue(n);
-      } catch (e3) { /* ignore */ }
+      var n = res.get('notes');
+      if (n === undefined || n === null || n === res) throw new Error('notes missing in dict result');
+      return parseNotesResult(n);
     }
-    // 对象键为 "0","1",... 的数组形态
     var keys = Object.keys(res);
-    if (keys.length && keys[0] === '0') {
+    if (keys.length === 0) throw new Error('notes missing in empty object');
+    if (/^\d+$/.test(keys[0])) {
       var out = [];
-      for (var i = 0; i < keys.length; i++) if (res[String(i)]) out.push(res[String(i)]);
+      for (var i = 0; i < keys.length; i++) {
+        if (res[String(i)] !== undefined) out.push(res[String(i)]);
+      }
       return out;
     }
   }
-  return [];
+  throw new Error('invalid get_notes_extended result');
+}
+
+// 兼容旧导出名：现在是严格解析，非法输入会抛错
+function extractNotesFromValue(res) {
+  return parseNotesResult(res);
 }
 
 function MaxLomGateway(LiveAPICtor) {
@@ -1909,7 +2099,6 @@ MaxLomGateway.prototype.getOwnTrackPath = function () {
   var p = '';
   if (api.unquotedpath) p = String(api.unquotedpath);
   else if (api.path) p = String(api.path);
-  // 去掉 LiveAPI.path 可能带的引号
   if (p.length >= 2 && p.charAt(0) === '"' && p.charAt(p.length - 1) === '"') {
     p = p.slice(1, -1);
   }
@@ -1923,14 +2112,16 @@ MaxLomGateway.prototype.getNotes = function (clipPath) {
   try {
     res = api.call('get_notes_extended', 0, 128, 0, 1000000);
   } catch (e) {
-    this.lastError = String(e);
-    return [];
+    this.lastError = 'get_notes_extended failed: ' + String((e && e.message) || e);
+    throw new Error(this.lastError);
   }
   try {
-    return extractNotesFromValue(res);
+    var notes = parseNotesResult(res);
+    this.lastError = '';
+    return notes;
   } catch (e2) {
-    this.lastError = String(e2);
-    return [];
+    this.lastError = 'parse notes failed: ' + String((e2 && e2.message) || e2);
+    throw new Error(this.lastError);
   }
 };
 
@@ -1938,6 +2129,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     MaxLomGateway: MaxLomGateway,
     extractNotesFromValue: extractNotesFromValue,
+    parseNotesResult: parseNotesResult,
   };
 }
 
@@ -1946,30 +2138,41 @@ if (typeof module !== 'undefined' && module.exports) {
 /* global outlet, post, LiveAPI, Date */
 
 /*
- * YL 练琴 v8 核心胶水（M0 诊断 + M1/M2 引擎接线）。
- * 拼接在 engine/policy/score/scheduler/judge/practice-engine/view-model/lom-* 之后。
+ * YL 练琴 v8 核心胶水（评审修复版）。
  *
- * 职责：
- *  - midiin 原始字节 → PracticeEngine.handleLiveByte → midiout（逐字节）
- *  - 轮询 Live 传输拍位/BPM/播放/循环 → PracticeEngine.tick（示范调度）→ midiout
- *  - 定期只读采集 Arrangement 谱面快照 → PracticeEngine.setArrangementSnapshot
- *  - 生成 ylsnap 诊断/绘图消息给浮窗；保留 M0 控制台诊断行
+ * 关键契约：
+ *  - engine 在脚本加载时即创建（纯 JS）；LiveAPI/LOM 是否就绪不影响现场 MIDI 转发与按键计数（CR-02）
+ *  - LiveAPI 初始化失败可重试；重试成功不重建 engine，不丢已按住的现场键
+ *  - Song 循环读取 loop_start + loop_length 计算右边界（CR-01），不使用 Song 不存在的 loop_end
+ *  - Transport 读取失败立即释放活动示范、保留现场按住来源并重置位置连续性（CR-03）
+ *  - 谱面快照区分成功/部分失败/整体失败；短暂失败保留上次有效索引并提示，持续失败暂停自动演奏（CR-09）
+ *  - 角色映射只按会话对象 ID（track.key）；禁止名称/索引回退（CR-06）
+ *  - 目标清单按变更发送 ylchart；逐帧 ylsnap 只带状态（PERF-03）
  */
 
-var engine = null;
+var engine = new PracticeEngine();
 var gateway = null;
 var liveSetApi = null;
-var roles = {}; // 角色映射（M1 临时；M3 接入持久化与轨道身份确认）
-var trackList = [];
-var playingTrackName = '';
+var roles = {}; // 会话内角色映射：track.key（LiveAPI id）→ left/right/unsplit；不持久化
 
 var initialized = false;
+var initAttempted = false;
+var nextInitRetryMs = 0;
+var initErrorPosted = false;
 var lastError = '';
+
 var SNAPSHOT_INTERVAL_MS = 200;
+var SNAPSHOT_FAILURE_GRACE_MS = 1000;
 var lastSnapshotMs = 0;
 var snapshotCount = 0;
 var snapshotLastMs = 0;
+var snapshotFailureSince = 0;
 var snapshotReadErrors = [];
+var lastSnapshotErrorText = '';
+var trackList = [];
+var playingTrackName = '';
+var chartDirty = true;
+var chartGen = 0;
 
 var lastTickMs = 0;
 var lastBeat = null;
@@ -2035,24 +2238,15 @@ function emitBytes(bytes) {
   for (var i = 0; i < bytes.length; i++) outlet(0, bytes[i]);
 }
 
-function refreshSnapshot() {
-  if (!initialized) return;
-  var t0 = Date.now();
-  var snap = null;
-  try {
-    gateway.beginRead();
-    try {
-      snap = readArrangementSnapshot(gateway, roles);
-    } finally {
-      gateway.endRead();
-    }
-  } catch (e) {
-    lastError = 'snapshot: ' + String(e);
-    snap = { tracks: [], readErrors: [String(e)] };
-  }
-  if (!snap) snap = { tracks: [], readErrors: ['null snapshot'] };
-  snapshotReadErrors = snap.readErrors || [];
-  engine.setArrangementSnapshot(snap);
+function formatReadError(e) {
+  if (!e) return 'unknown read error';
+  var scope = e.scope || 'read';
+  var path = e.path || '';
+  var msg = e.error || String(e);
+  return scope + (path ? ' @ ' + path : '') + ': ' + msg;
+}
+
+function updateTrackListFromSnapshot(snap) {
   trackList = [];
   playingTrackName = '';
   for (var ti = 0; ti < snap.tracks.length; ti++) {
@@ -2065,39 +2259,77 @@ function refreshSnapshot() {
     });
     if (trk.isPlayingTrack) playingTrackName = trk.name || ('轨道 ' + (trk.index + 1));
   }
+}
+
+function refreshSnapshot(now) {
+  if (!initialized || !gateway) return;
+  if (now === undefined) now = Date.now();
+  var t0 = Date.now();
+  var snap = null;
+  try {
+    gateway.beginRead();
+    try {
+      snap = readArrangementSnapshot(gateway, roles);
+    } finally {
+      gateway.endRead();
+    }
+  } catch (e) {
+    snap = {
+      tracks: [], readErrors: [{ path: 'live_set', scope: 'snapshot', error: String((e && e.message) || e) }],
+      complete: false,
+    };
+  }
+  if (!snap) snap = { tracks: [], readErrors: [{ scope: 'snapshot', path: 'live_set', error: 'null snapshot' }], complete: false };
+  snapshotReadErrors = snap.readErrors || [];
+  var complete = snap.complete === true && snapshotReadErrors.length === 0;
+
+  if (complete) {
+    snapshotFailureSince = 0;
+    lastSnapshotErrorText = '';
+    engine.setArrangementSnapshot(snap);
+    updateTrackListFromSnapshot(snap);
+    chartDirty = true;
+    if (engine.autoSuspended) engine.resumeAutomation();
+  } else {
+    lastSnapshotErrorText = formatReadError(snapshotReadErrors[0]);
+    if (!snapshotFailureSince) snapshotFailureSince = now;
+    if (now - snapshotFailureSince >= SNAPSHOT_FAILURE_GRACE_MS && !engine.autoSuspended) {
+      // 持续失败：释放活动示范、保护现场按住音、暂停自动演奏（不覆盖最近有效显示/索引）
+      var released = engine.suspendAutomation('snapshot_unavailable');
+      emitBytes(released);
+    }
+  }
   snapshotLastMs = Math.max(0, Date.now() - t0);
-  lastSnapshotMs = Date.now();
+  lastSnapshotMs = now;
   snapshotCount++;
 }
 
 function setrole(trackKey, role) {
-  if (role === 'left' || role === 'right' || role === 'unsplit') roles[String(trackKey)] = role;
-  else delete roles[String(trackKey)];
-  refreshSnapshot();
-}
-
-function clearsnapshotcache() {
-  if (initialized && gateway) gateway.endRead();
+  var key = String(trackKey);
+  if (role === 'left' || role === 'right' || role === 'unsplit') roles[key] = role;
+  else delete roles[key];
+  chartDirty = true;
+  if (initialized) refreshSnapshot(Date.now());
+  lastUiMs = 0;
 }
 
 function init() {
+  initAttempted = true;
   if (initialized) return;
   if (typeof LiveAPI === 'undefined') {
     lastError = 'LiveAPI unavailable';
+    nextInitRetryMs = Date.now() + 1000;
     return;
   }
   try {
     liveSetApi = new LiveAPI(function () {}, 'live_set');
     var probe = liveSetApi.get('tempo');
-    if (probe === undefined || probe === null) {
-      lastError = 'live_set probe returned empty';
-      return;
-    }
-    engine = new PracticeEngine();
+    if (probe === undefined || probe === null) throw new Error('live_set probe returned empty');
     gateway = new MaxLomGateway(LiveAPI);
     initialized = true;
+    initErrorPosted = false;
     var now = Date.now();
-    win = makeWindow(now);
+    if (!win) win = makeWindow(now);
     lastTickMs = now;
     lastPostMs = now;
     lastUiMs = 0;
@@ -2105,16 +2337,40 @@ function init() {
     lastBeatChangeMs = now;
     lastSnapshotMs = 0;
     snapshotCount = 0;
-    refreshSnapshot();
-    if (typeof post === 'function') post('[YL] core ready (v8 + LiveAPI, engine v0.2)\n');
+    snapshotFailureSince = 0;
+    snapshotReadErrors = [];
+    lastSnapshotErrorText = '';
+    refreshSnapshot(now);
+    chartDirty = true;
+    if (typeof post === 'function') post('[YL] core ready (v8 + LiveAPI, engine v0.3)\n');
   } catch (e) {
-    lastError = String(e);
-    if (typeof post === 'function') post('[YL] init error: ' + lastError + '\n');
+    lastError = 'init pending: ' + String((e && e.message) || e);
+    nextInitRetryMs = Date.now() + 1000;
+    if (!initErrorPosted && typeof post === 'function') {
+      post('[YL] init pending: ' + String((e && e.message) || e) + '\n');
+      initErrorPosted = true;
+    }
   }
 }
 
 function sendUi(snap) {
   outlet(1, 'ylsnap', JSON.stringify(snap));
+}
+
+function sendChart() {
+  var list = [];
+  for (var i = 0; i < engine.visibleTargets.length; i++) {
+    var t = engine.visibleTargets[i];
+    list.push([t.pitch, round(t.onsetBeat, 5), round(t.endBeat, 5), t.role]);
+  }
+  chartGen++;
+  chartDirty = false;
+  outlet(1, 'ylchart', JSON.stringify({
+    gen: chartGen,
+    targets: list,
+    visible: engine.visibleTargets.length,
+    total: engine.index.counts ? engine.index.counts.targets : 0,
+  }));
 }
 
 function readTransport(now) {
@@ -2124,23 +2380,30 @@ function readTransport(now) {
   var playing = readSetNumber('is_playing');
   var loop = readSetNumber('loop');
   var loopStart = readSetNumber('loop_start');
-  var loopEnd = readSetNumber('loop_end');
-  if (tempo === null || playing === null || loop === null || loopStart === null || loopEnd === null) return null;
+  var loopLength = readSetNumber('loop_length');
+  if (tempo === null || playing === null || loop === null || loopStart === null || loopLength === null) return null;
+  if (!(tempo > 0) || !(loopLength >= 0)) return null;
   return {
     beat: beat, bpm: tempo, playing: !!playing, loop: !!loop,
-    loopStart: loopStart, loopEnd: loopEnd, wallMs: now,
+    loopStart: loopStart, loopEnd: loopStart + loopLength, wallMs: now,
   };
 }
 
 function buildUiSnapshot(tr, now) {
   var livePitches = engine.getLivePitches();
   var last = engine.lastJudgment || { kind: 'none' };
-  var status = engine.getStatus();
   var active = engine.getActiveDemoVoices();
-  var targetList = [];
-  for (var tl = 0; tl < engine.visibleTargets.length; tl++) {
-    var tg = engine.visibleTargets[tl];
-    targetList.push([tg.pitch, round(tg.onsetBeat, 5), round(tg.endBeat, 5), tg.role]);
+  var status = engine.getStatus();
+  var statusCode = status.code;
+  var statusText = status.text;
+  if (lastSnapshotErrorText) {
+    if (engine.autoSuspended) {
+      statusCode = 'snapshot_suspended';
+      statusText = '谱面读取持续失败，已暂停自动演奏：' + lastSnapshotErrorText + '；现场输入仍可弹。';
+    } else {
+      statusCode = 'snapshot_error';
+      statusText = '谱面读取异常，暂保留上次谱面：' + lastSnapshotErrorText;
+    }
   }
   return {
     t: now,
@@ -2177,37 +2440,49 @@ function buildUiSnapshot(tr, now) {
     feedbackOn: engine.settings.feedbackOn ? 1 : 0,
     lastKind: last.kind || 'none',
     lastDeltaMs: (last.kind && last.kind !== 'none' && typeof last.deltaMs === 'number') ? round(last.deltaMs, 2) : null,
-    statusCode: status.code,
-    statusText: status.text,
+    statusCode: statusCode,
+    statusText: statusText,
     accompanyOn: engine.settings.accompanyOn ? 1 : 0,
     previewBeats: engine.settings.previewBeats,
     hitMs: engine.settings.hitMs,
     earlyLateMs: engine.settings.earlyLateMs,
     calibrationMs: engine.settings.calibrationMs,
     playingTrackName: playingTrackName,
-    targetList: targetList,
+    chartGen: chartGen,
+    autoSuspended: engine.autoSuspended ? 1 : 0,
+    suspendReason: engine.suspendReason || '',
+    snapshotError: lastSnapshotErrorText,
     tracks: trackList,
     activeTargets: active.map(function (v) {
       return { id: v.targetId, pitch: v.pitch, role: v.role, endBeat: v.endBeat };
     }),
     snapshotCount: snapshotCount,
     snapshotLastMs: snapshotLastMs,
-    snapshotReadErrors: snapshotReadErrors,
+    snapshotReadErrors: snapshotReadErrors.map(formatReadError),
     error: lastError,
   };
 }
 
 function bang() {
-  if (!initialized) return;
+  if (!initialized) {
+    if (initAttempted && Date.now() >= nextInitRetryMs) init();
+    if (!initialized) return;
+  }
   var now = Date.now();
   if (now - lastSnapshotMs >= SNAPSHOT_INTERVAL_MS) {
-    refreshSnapshot();
+    refreshSnapshot(now);
   }
   var tr = readTransport(now);
-  if (!tr) return;
+  if (!tr) {
+    // Transport 不可用：停止自动演奏并释放活动示范音，现场转发继续（CR-03）
+    var lostBytes = engine.transportLost('transport_lost');
+    emitBytes(lostBytes);
+    return;
+  }
 
   var bytes = engine.tick(tr);
   emitBytes(bytes);
+  if (chartDirty) sendChart();
 
   var dt = now - lastTickMs;
   lastTickMs = now;
@@ -2271,24 +2546,27 @@ function bang() {
   }
 }
 
+/*
+ * MIDI 入口：无论 LiveAPI/transport 是否可用都转发与计数（CR-02）。
+ * 不在入口做 initialized 判断。
+ */
 function msg_int(v) {
   if (typeof v !== 'number') return;
   if (v < 0 || v > 255) return;
-  if (!initialized || !engine) return;
   var out = engine.handleLiveByte(v);
   emitBytes(out);
 }
 
 function panic() {
-  if (!initialized || !engine) return;
   var out = engine.panic();
   emitBytes(out);
+  chartDirty = true;
   lastUiMs = 0;
 }
 
 /*
- * 窗口/面板命令入口（经 [r ---yl_cmd] 或测试直接调用）。
- * 支持：cmd('set', key, value)、cmd('role', trackKey, role)、cmd('panic')、cmd('refresh')。
+ * 窗口/面板命令入口：
+ *  cmd set <key> <value> | cmd role <trackKey> <role> | cmd panic | cmd refresh | cmd chart
  */
 function cmd() {
   var args = Array.prototype.slice.call(arguments);
@@ -2306,13 +2584,13 @@ function cmd() {
     }
     if (Object.keys(partial).length) {
       engine.setSettings(partial);
+      chartDirty = true;
       lastUiMs = 0;
     }
     return;
   }
   if (op === 'role') {
     setrole(args[1], args[2]);
-    lastUiMs = 0;
     return;
   }
   if (op === 'panic') {
@@ -2320,8 +2598,13 @@ function cmd() {
     return;
   }
   if (op === 'refresh') {
-    refreshSnapshot();
+    refreshSnapshot(Date.now());
     lastUiMs = 0;
+    return;
+  }
+  if (op === 'chart') {
+    sendChart();
+    return;
   }
 }
 

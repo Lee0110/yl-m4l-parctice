@@ -12,6 +12,10 @@ var snap = null;
 var lastSnapAt = 0;
 var hitRegions = [];
 var diagOpen = false;
+var chartTargets = null;   // 来自 ylchart 的可见目标清单（仅在谱面/角色变化时更新）
+var chartGen = 0;
+var lastChartRequestGen = -1;
+var rolePage = 0;          // 轨道角色按钮分页（CR-10）
 
 var C = {
   bg: [0.070, 0.078, 0.095, 1.0],
@@ -50,7 +54,23 @@ function ylsnap(json) {
   } catch (e) {
     snap = null;
   }
+  if (snap && snap.chartGen !== undefined && snap.chartGen !== chartGen
+      && lastChartRequestGen !== snap.chartGen) {
+    lastChartRequestGen = snap.chartGen;
+    cmdChart();
+  }
   lastSnapAt = Date.now();
+  mgraphics.redraw();
+}
+
+function ylchart(json) {
+  try {
+    var obj = JSON.parse(json);
+    chartTargets = Array.isArray(obj.targets) ? obj.targets : [];
+    chartGen = obj.gen || 0;
+  } catch (e2) {
+    chartTargets = null;
+  }
   mgraphics.redraw();
 }
 
@@ -131,6 +151,7 @@ function handLabel(mode) {
 function cmdSet(k, v) { outlet(0, 'cmd', 'set', k, v); }
 function cmdRole(k, v) { outlet(0, 'cmd', 'role', k, v); }
 function cmdPanic() { outlet(0, 'cmd', 'panic'); }
+function cmdChart() { outlet(0, 'cmd', 'chart'); }
 
 function addHit(x, y, w, h, action, a, b) {
   hitRegions.push({ x: x, y: y, w: w, h: h, action: action, a: a, b: b });
@@ -180,8 +201,10 @@ function drawHeader(W, H) {
 
 function drawStatusBanner(W, y, snap) {
   if (!snap || !snap.statusCode || snap.statusCode === 'ok' || !snap.statusText) return false;
-  var bg = (snap.statusCode === 'playing_track_role' || snap.statusCode === 'track_issue') ? C.warnBg : C.chipOff;
-  var fg = (snap.statusCode === 'playing_track_role' || snap.statusCode === 'track_issue') ? C.orange : C.text;
+  var warn = snap.statusCode === 'playing_track_role' || snap.statusCode === 'track_issue'
+    || snap.statusCode === 'snapshot_error' || snap.statusCode === 'snapshot_suspended';
+  var bg = warn ? C.warnBg : C.chipOff;
+  var fg = warn ? C.orange : C.text;
   fillRect(24, y, W - 48, 30, bg);
   strokeRect(24.5, y + 0.5, W - 49, 29, C.panelLine, 1);
   textAt(snap.statusText, 36, y + 20, 13, fg);
@@ -190,7 +213,8 @@ function drawStatusBanner(W, y, snap) {
 
 function drawPractice(snap, x, y, w, h, showDiag) {
   var targets = [];
-  var list = snap.targetList || [];
+  // PERF-03：优先使用低频 ylchart 缓存；兼容旧快照中的 targetList 字段
+  var list = (chartTargets !== null) ? chartTargets : (snap.targetList || []);
   for (var i = 0; i < list.length; i++) {
     var a = list[i];
     targets.push({ id: 't' + i, role: a[3], pitch: a[0], onsetBeat: a[1], endBeat: a[2], velocity: 80 });
@@ -348,23 +372,67 @@ function drawControls(snap, x, y, w, h) {
     return;
   }
   var rightLimit = x + w - 12;
+  var pagerReserve = 86;
+  var avail = rightLimit - rx - pagerReserve;
+  if (avail < 96) avail = Math.max(60, rightLimit - rx - pagerReserve);
+  // 构建分页：长名称截断到单页可用宽度；每页至少放 1 条轨道，确保全部轨道可访问
+  var pages = [];
+  var curPage = [];
+  var used = 0;
   for (var ti = 0; ti < tracks.length; ti++) {
     var tr = tracks[ti];
     var isPlaying = !!tr.isPlayingTrack;
-    var label = (tr.name || ('轨道 ' + (ti + 1))) + '：' + (isPlaying ? '弹奏轨（不可作谱面）' : roleLabel(tr.role));
-    var bw = Math.ceil(textWidth(label, 13)) + 22;
-    if (rx + bw > rightLimit) {
-      textAt('…', rx + 4, row2Y + 21, 13, C.dim);
-      break;
+    var rawLabel = (tr.name || ('轨道 ' + (ti + 1))) + '：' + (isPlaying ? '弹奏轨（不可作谱面）' : roleLabel(tr.role));
+    var label = fitText(rawLabel, Math.max(24, avail - 22), 13);
+    var bw = Math.min(avail, Math.ceil(textWidth(label, 13)) + 22);
+    if (bw < 48) bw = Math.min(Math.max(48, avail), 48);
+    if (curPage.length > 0 && used + bw + 7 > avail) {
+      pages.push(curPage);
+      curPage = [];
+      used = 0;
     }
-    var rcol = isPlaying ? C.panelLine : roleColor(tr.role);
-    var rfill = isPlaying ? C.controlDisabled : ((tr.role && tr.role !== 'none') ? C.controlOn : C.control);
-    fillRect(rx, row2Y, bw, 32, rfill);
-    strokeRect(rx + 0.5, row2Y + 0.5, bw - 1, 31, rcol, rcol === C.panelLine ? 1 : 1.5);
-    centerTextAt(label, rx + bw / 2, row2Y + 21, 13, isPlaying ? C.dim : C.text);
-    if (!isPlaying) addHit(rx, row2Y, bw, 32, 'roleCycle', tr.key);
-    rx += bw + 7;
+    curPage.push({ track: tr, label: label, width: bw, isPlaying: isPlaying });
+    used += bw + 7;
   }
+  if (curPage.length) pages.push(curPage);
+  if (rolePage < 0) rolePage = 0;
+  if (rolePage >= pages.length) rolePage = pages.length - 1;
+  var page = pages[rolePage];
+  for (var pi = 0; pi < page.length; pi++) {
+    var item = page[pi];
+    var ptr = item.track;
+    var isPlay = item.isPlaying;
+    var rcol = isPlay ? C.panelLine : roleColor(ptr.role);
+    var rfill = isPlay ? C.controlDisabled : ((ptr.role && ptr.role !== 'none') ? C.controlOn : C.control);
+    fillRect(rx, row2Y, item.width, 32, rfill);
+    strokeRect(rx + 0.5, row2Y + 0.5, item.width - 1, 31, rcol, rcol === C.panelLine ? 1 : 1.5);
+    centerTextAt(item.label, rx + item.width / 2, row2Y + 21, 13, isPlay ? C.dim : C.text);
+    if (!isPlay) addHit(rx, row2Y, item.width, 32, 'roleCycle', ptr.key);
+    rx += item.width + 7;
+  }
+  if (pages.length > 1) {
+    var pagerX = rightLimit - 78;
+    var prevEnabled = rolePage > 0;
+    var nextEnabled = rolePage < pages.length - 1;
+    drawPagerButton(pagerX, row2Y, '‹', prevEnabled, 'rolePrev');
+    centerTextAt((rolePage + 1) + '/' + pages.length, pagerX + 39, row2Y + 21, 12, C.muted);
+    drawPagerButton(pagerX + 52, row2Y, '›', nextEnabled, 'roleNext');
+  }
+}
+
+function fitText(s, maxW, size) {
+  s = String(s);
+  if (maxW <= 8 || textWidth(s, size) <= maxW) return s;
+  var t = s;
+  while (t.length > 1 && textWidth(t + '…', size) > maxW) t = t.slice(0, -1);
+  return t + '…';
+}
+
+function drawPagerButton(x, y, glyph, enabled, action) {
+  fillRect(x, y, 26, 32, enabled ? C.control : C.controlDisabled);
+  strokeRect(x + 0.5, y + 0.5, 25, 31, C.panelLine, 1);
+  centerTextAt(glyph, x + 13, y + 22, 16, enabled ? C.text : C.dim);
+  if (enabled) addHit(x, y, 26, 32, action);
 }
 
 function drawDiagnosticsOverlay(snap, ax, ay, aw, ah) {
@@ -455,6 +523,12 @@ function handleAction(r) {
     var idx = order.indexOf(role);
     var nextRole = order[(idx + 1) % order.length];
     cmdRole(r.a, nextRole);
+  } else if (r.action === 'rolePrev') {
+    if (rolePage > 0) rolePage--;
+    mgraphics.redraw();
+  } else if (r.action === 'roleNext') {
+    rolePage++;
+    mgraphics.redraw();
   } else if (r.action === 'diag') {
     diagOpen = !diagOpen;
     mgraphics.redraw();

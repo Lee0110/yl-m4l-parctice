@@ -7,7 +7,8 @@
  * 读取 src/core/engine.js + src/core/max-core.js + src/ui/practice-ui.js，
  * 生成自包含的 build/YL-Practice.maxpat 与 dist/YL-Practice.amxd。
  *
- * .amxd 容器（Live 12.4.3 实测：见 docs/verification.md）：
+ * .amxd 容器（结构核对自 Live 12 Suite 随附 .amxd 示例与产物静态解析；
+ * Live 实例内实际加载结果见 docs/verification.md）：
  *   "ampf" + u32le(4) + "mmmm"             设备类型：MIDI Effect
  *   "meta" + u32le(4) + u32le(0)
  *   "ptch" + u32le(len) + patcher JSON + NUL
@@ -15,6 +16,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -360,6 +362,18 @@ function writeAmxd(file, patcher) {
   fs.writeFileSync(file, Buffer.concat(chunks));
 }
 
+function sha256File(rel) {
+  return crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, rel))).digest('hex');
+}
+
+function listFiles(dir, endPattern) {
+  const out = [];
+  for (const name of fs.readdirSync(path.join(ROOT, dir)).sort()) {
+    if (endPattern.test(name)) out.push(dir + '/' + name);
+  }
+  return out;
+}
+
 function main() {
   fs.mkdirSync(BUILD, { recursive: true });
   fs.mkdirSync(DIST, { recursive: true });
@@ -375,6 +389,28 @@ function main() {
 
   const amxdPath = path.join(DIST, DEVICE_FILE + '.amxd');
   writeAmxd(amxdPath, patcher);
+
+  // 新鲜度清单（ENG-02）：源与生成物哈希绑定，测试可识别过期产物；npm test 会先重建
+  const inputs = []
+    .concat(listFiles('src/core', /\.js$/))
+    .concat(listFiles('src/ui', /\.js$/))
+    .concat(['tools/build.mjs', 'package.json']);
+  const outputs = [
+    'build/core.bundle.js', 'build/ui.bundle.js',
+    'build/' + DEVICE_FILE + '.maxpat', 'dist/' + DEVICE_FILE + '.amxd',
+  ];
+  const inputHashes = {};
+  const outputHashes = {};
+  for (const f of inputs) inputHashes[f] = sha256File(f);
+  for (const f of outputs) outputHashes[f] = sha256File(f);
+  const manifest = {
+    schema: 1,
+    inputs: inputHashes,
+    outputs: outputHashes,
+    amxdSize: fs.statSync(amxdPath).size,
+    maxpatChars: maxpat.length,
+  };
+  fs.writeFileSync(path.join(BUILD, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
   console.log('built', path.relative(ROOT, path.join(BUILD, DEVICE_FILE + '.maxpat')),
     '(' + maxpat.length + ' bytes)');

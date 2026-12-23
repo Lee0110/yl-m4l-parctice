@@ -5,6 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const root = path.join(__dirname, '..');
 
@@ -80,4 +81,19 @@ test('产物：构建不引用外部 JS 文件或第三方依赖', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies, undefined);
+});
+
+test('ENG-02：产物哈希与当前源码一致，过期产物可被识别（npm test 会先重建）', () => {
+  const manifestPath = path.join(root, 'build', 'manifest.json');
+  assert.ok(fs.existsSync(manifestPath), '缺少 build/manifest.json：请运行 npm test 重建');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const sha = (rel) => crypto.createHash('sha256').update(fs.readFileSync(path.join(root, rel))).digest('hex');
+  for (const [rel, expected] of Object.entries(manifest.inputs)) {
+    assert.equal(sha(rel), expected, '源码已变更但产物未重建（过期输入 ' + rel + '）：请运行 npm test');
+  }
+  for (const [rel, expected] of Object.entries(manifest.outputs)) {
+    assert.equal(sha(rel), expected, '生成物与清单不一致（可能被手工改动或过期 ' + rel + '）：请运行 npm test');
+  }
+  assert.equal(fs.statSync(path.join(root, 'dist', 'YL-Practice.amxd')).size, manifest.amxdSize);
+  assert.equal(fs.statSync(path.join(root, 'build', 'YL-Practice.maxpat')).isFile(), true);
 });

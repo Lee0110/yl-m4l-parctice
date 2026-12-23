@@ -17,7 +17,7 @@ function loadIntegrationCore() {
   const clock = { now: 1000 };
   const values = {
     current_song_time: 0, tempo: 120, is_playing: 0,
-    loop: 0, loop_start: 0, loop_end: 4,
+    loop: 0, loop_start: 0, loop_length: 4,
   };
   const ownPath = 'live_set tracks 0';
   const store = {
@@ -91,7 +91,7 @@ test('max-core 集成：LOM 快照→角色→示范触发→现场命中→UI �
   const { context, out0, out1, clock, values } = loadIntegrationCore();
   context.init();
   assert.equal(context.engine.index.targets.length, 0); // 未配置角色
-  context.cmd('role', 'LH', 'left');
+  context.cmd('role', '12', 'left');
   assert.equal(context.engine.index.targets.length, 1);
   assert.equal(context.engine.getStatus().code, 'no_input');
   context.cmd('set', 'demoOn', 1);
@@ -140,14 +140,14 @@ test('max-core 集成：LOM 快照→角色→示范触发→现场命中→UI �
 test('max-core 集成：改角色后目标消失，下一次示范轮询释放活动音', () => {
   const { context, out0, clock, values } = loadIntegrationCore();
   context.init();
-  context.setrole('LH', 'left');
+  context.setrole('12', 'left');
   context.engine.setSettings({ demoOn: true });
   clock.now = 1000; context.bang();
   values.is_playing = 1; values.current_song_time = 0; clock.now = 1010; context.bang();
   values.current_song_time = 1.01; clock.now = 1010 + 1.01 * 500; context.bang();
   assert.equal(context.engine.getActiveDemoVoices().length, 1);
   // 把 LH 角色改回不参与：快照重建后目标为 0，下一次轮询释放示范音
-  context.setrole('LH', 'none');
+  context.setrole('12', 'none');
   assert.equal(context.engine.index.targets.length, 0);
   const before = out0.length;
   clock.now += 20; // 仍在 1.01 拍附近，不前进

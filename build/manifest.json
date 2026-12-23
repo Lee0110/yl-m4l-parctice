@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "inputs": {
+    "src/core/engine.js": "ca0ecf53fc5a9abfe69e54cbd8078ac3633875b4f725b5ee6d1935fff9b21d4b",
+    "src/core/judge.js": "a7b949e6e89a2ae2729fa5ac35ab321b922b81bb29d7560c3a881dfcbe717cae",
+    "src/core/lom-gateway.js": "abfd191eac8479a44068e59850a7263738a3358f859a4ee260158e49914c4daa",
+    "src/core/lom-snapshot.js": "5dffc5c4cff1481a4cf34c46a19cab6707f92f219083dbb0419998610d951cd5",
+    "src/core/max-core.js": "1cdc1b0fb72952452ea76647aba505b17f2f21764f1e659a2ed34b1cd5ad32ba",
+    "src/core/policy.js": "3c3d0e03b38079743d63d93cb1688c4875013d206d6fefb6cae5d6a253cc2c23",
+    "src/core/practice-engine.js": "d40ec9fbf1f28af70aab50fe92d2291a163f341cb0bc5a25b8cc738f1962bdca",
+    "src/core/scheduler.js": "3e7b565ab855d81eeac95531230c21383522d34a44a3b45cd92ae1d2ff90e36f",
+    "src/core/score.js": "fcc6f5414e53fbdecc8fe7f0a90e88e93c5c958fa6a05c8a8049fb754cf46dfd",
+    "src/core/view-model.js": "91f74632b3d2156011ab58381e8d08eb01d27878013b900191c1cf2bb09bb4d5",
+    "src/ui/practice-ui.js": "de9b3e014b62e5c9c492ffaf428688c96da30d9eda533f1e0f64245f23feaf5e",
+    "tools/build.mjs": "b86a4200877546107c191ebeb611accc6a0fd868fd8c7720c61a85152c7a2573",
+    "package.json": "b02d16fd0281cb06c33131ea4fbc745a455ba89e23744c04422f5aa2dacdda37"
+  },
+  "outputs": {
+    "build/core.bundle.js": "258f4835b0ccf6fea7382895d8cb55a5a78cf6fc6578242dabf950532f8c9e6f",
+    "build/ui.bundle.js": "3fe55b8e67f94c355127f32d56b70f3a31c99a9c48d1601b4643f65ff3b2990d",
+    "build/YL-Practice.maxpat": "a7b7202c9e1c5984dfab9658d87abbed9e60544d3b9f789fce3b840cd3dcac0b",
+    "dist/YL-Practice.amxd": "3d786185db345e6c9b0f114b8fdec860034dc631de2701138e39a0ef9f0af010"
+  },
+  "amxdSize": 136011,
+  "maxpatChars": 126062
+}

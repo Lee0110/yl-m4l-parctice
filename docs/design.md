@@ -90,33 +90,35 @@ dist/
 
 ### 3.2 来源计数（方案 B）实现模型
 
-对每个 `(channel, pitch)` 维护 `{live: 非负整数, demo: 非负整数}`：
+对每个 `(channel, pitch)` 维护 `{liveHeld: boolean, demo: 非负整数}`（评审 CR-08 后纯现场不再按重复按键计数）：
 
-- 现场 Note On（力度 > 0）：`live++`，原样转发全部字节（即使 demo 已在响，仍重触发 Note On）。
-- 现场 Note Off（0x8n 或力度 0 的 Note On）：`live = max(0, live−1)`；若 `demo === 0` 立即转发原始字节；否则暂缓（不发送）。无记录的孤立 Note Off 直接透传。
-- 示范 Note On（`demoVoiceId` 触发）：`demo++`，设备经 `outlet(0)` 发 `0x90|ch, pitch, vel`。同一 `(ch,pitch)` 的多个示范来源都计增，互不截断；不承诺独立音色/力度。
-- 示范 Note Off：`demo = max(0, demo−1)`；仅当 `live === 0 && demo === 0` 才发 `0x80|ch, pitch, 0`，否则不发。
-- 计数都归零后删除表项。panic：对每个 `demo > 0` 的键发 `0x80|ch,pitch,0`，清空所有计数与活动表；之后需新的 Note On 才会重新发声。
-- **本色层**另记实际收到的现场按键（按下即亮、松开即灭，不含示范/伴奏/踏板）：与 `live` 计数同源，但显示层不因示范释放被抑制。
+- 现场 Note On（力度 > 0）：`liveHeld = true`，原样转发全部字节（即使 demo 已在响，仍重触发 Note On）。
+- 现场 Note Off（0x8n 或力度 0 的 Note On）：**只要 `demo === 0`（无示范重叠）就立即原样转发该条释放消息及其原始力度**，并置 `liveHeld = false`；纯现场同音重复按下/松开也不吞消息。仅当 `demo > 0` 时才暂缓该现场释放（不发送）。
+- 示范 Note On（设备调度触发）：`demo++`，设备经 `outlet(0)` 发 `0x90|ch, pitch, vel`。同一 `(ch,pitch)` 的多个示范来源都计增，互不截断；不承诺独立音色/力度。
+- 示范 Note Off：`demo = max(0, demo−1)`；仅当 `!liveHeld && demo === 0` 才发 `0x80|ch, pitch, 0`，否则不发。
+- 两侧都无按住来源后删除表项。panic：先同时关闭示范与伴弹开关（`demoOn = false`, `accompanyOn = false`，直到用户主动重开），再对每个 `demo > 0` 的键发 `0x80|ch,pitch,0`，清空所有计数与活动表、实按层；现场后续新输入恢复前保持静默自动演奏，已按住的键不再被设备视为来源。
+- **实物按层**另记实际收到的现场按键（按下即亮、松开即灭，不含示范/伴奏/踏板）：与 `liveHeld` 同源，但显示层不因示范释放被抑制。
 - 通道默认：示范音通道 1；现场按原通道。
 
 ### 3.3 时间、轮询与调度
 
 - 时间坐标只用 Live Arrangement 拍位（`live_set.current_song_time`，四分音符拍）。LOM 读取全部经 v8 内 `LiveAPI` 同步 getter，由 Max 调度器的 `[metro 5]` 节拍触发（M0 实测刷新粒度后决定是否调整周期，优先保证 MIDI 处理不被重活阻塞）。
-- 每次轮询读：`current_song_time`、`tempo`、`is_playing`、`loop`、`loop_start`、`loop_end`（M0 记录一次读取耗时与更新频率）。只在轮询线程读取缓存，MIDI 回调不直接查询 LOM。
+- 每次轮询读 Song 的 `current_song_time`、`tempo`、`is_playing`、`loop`、`loop_start`、**`loop_length`**（Song 没有 `loop_end`；右边界 = `loop_start + loop_length`）；`loop_end` 仅属于 Clip 属性。只在轮询线程读取缓存，MIDI 回调不直接查询 LOM。
 - **显示/判定位置**：M0 直接显示 LOM 最近值；M1 起可在两次 LOM 更新间用单调时钟本地外推做平滑，但每次 LOM 更新必须归位到真实拍位，不累计漂移；BPM 变化只影响毫秒↔拍换算，不改变拍位坐标。
-- **示范调度**（M1/M2 实现，M0 先定义不变量）：
+- **示范调度**（评审 CR-04/CR-05 修订）：
   - 每个目标有 `onsetBeat`、`endBeat`、`pitch`、`velocity`、`role`、来源身份。
-  - 循环/定位/暂停/停止/切换策略：先释放所有不再允许的活动示范音（走 3.2 的示范释放），不追补已越过的起音；恢复/定位后仅从当前位置（含恰好等于位置）的起音开始。
-  - Live loop `[loop_start, loop_end)`：折返时先释放上一轮全部示范活动音，再按新一轮顺序处理；循环首音只触发一次。现场按住音与踏板不受影响（其 Note Off 仍由仲裁器保护）。
+  - 停止后起播：正常原位恢复含恰好等于暂停位置的起音；若停止期间被换位置起播，以实际起播位置窗口为准，不补跨越长音；向上次停在 8 后直接 0 起播仍触发首音。
+  - Live loop `[loop_start, loop_start+loop_length)`：仅当播放中拍位向后且新拍位位于循环左边界容差内、且来自接近循环右边界的位置时判定为真实折返；折返先释放上一轮全部活动示范音，再只处理 `[loop_start, 当前拍位]` 内的有效起音（不包含循环右边界，3.995 不误触发）。循环首音在连续采样/重复同拍下只触发一次。其它后退/前跳为手动定位：释放全部活动音，只接受当前样本拍位及之后的起音，不追补已越过起音。现场长按保护由 3.2 仲裁保证。
   - 不依赖窗口帧；窗口关闭时调度照常运行。
-- MIDI 判定时刻用单调墙面时钟（`performance.now()`/`Date.now()`，M0 确认精度）；偏差 = 现场起音到达时的歌曲拍位换算 ms − 目标起音拍位换算 ms。阈值按当前 BPM 从 ms 换算，校准值随即时设置生效。
+- MIDI 判定时刻用单调墙面时钟（`performance.now()`/`Date.now()`，M0 确认精度）；偏差 = 现场起音到达时的歌曲拍位换算 ms − 目标起音拍位换算 ms。阈值按当前 BPM 从 ms 换算，校准值随即时设置生效。判定候选必须与调度/显示使用同一 Arrangement loop 有效边界：循环启用且播放头在循环内时只考虑 `[loop_start, loop_start+loop_length)` 内的起音（右边界开区间，循环外/右边界目标不命中）；下一轮折返重置命中状态后可再次命中；纯视觉预览副本不进入判定。
 
 ### 3.4 谱面读取与角色（M1+）
 
 - 通过 `LiveAPI` 从 `live_set` 遍历 tracks；只读 `arrangement_clips`（不读 Session clip slots）。每条 clip 取 `start_time`、`end_time`、`start_marker`、`end_marker`、`looping`、`loop_start`、`loop_end`、`muted`、notes 等（以 M0/M1 在 12.4.3 实测可用的属性为准）。
+- 性能范围（PERF-01）：只为角色是 left/right/unsplit 的活动轨道枚举 clips；静音片段与非 MIDI 片段不调用 `get_notes_extended`；不参与/未注册轨道不读取 clips/音符。
+- 错误与恢复（CR-09）：`get_notes_extended` 抛错/非法结果必须抛错并记录 `{path, scope, trackKey, clipKey, error}`，合法 `{"notes":[]}` 才算空谱。快照区分成功、合法空谱、部分失败、整体失败；短暂失败提示并保留上次有效索引/显示；失败持续超过宽限（1,000 ms）释放示范并暂停自动演奏（保留现场输入），恢复后应用新快照并恢复自动演奏；合法清空可正常同步为空。
 - 有效目标 = clip 时间线位置 + 标记/裁切 + 片段 Loop 展开 + 片段/音符静音过滤 + 起止拍；不含移调/量化/概率随机。结果存为按起音排序的只读数组，不写回任何 clip。
-- 角色映射：设备保存每个谱面轨的身份与角色（不参与 / 左手 / 右手 / 未分手）。身份校验使用轨道稳定标识（优先 LOM 可用 id；否则名称+索引+快照指纹）；无法可靠对应时显示「待确认 / 缺失」，绝不静默套到其它轨。弹奏轨自身不允许被指定为谱面轨。
+- 角色映射：会话内只按唯一对象 ID（`track.key` = LiveAPI id）绑定，禁止名称/索引回退或跨键空间碰撞（CR-06）；重排/重名仍按 ID 跟随，身份丢失时不静默换轨。跨 Set 恢复用持久化记录与当前对象 ID 分开处理（M3，待实现）；无法可靠对应时显示「待确认 / 缺失」，弹奏轨自身不允许被指定为谱面轨。
 - 谱面同步：轮询/观察触发脏标记后重建索引；结果带 generation 号，UI 与调度只读最新 generation；活动示范与索引不一致时按旧/新目标边界释放，避免幽灵音（M1 实测同步延迟）。
 - 手部策略、伴弹、未分手提示按 PRD 5.5.2 的表实现为纯函数，M2 单测穷举组合。
 
@@ -130,7 +132,8 @@ dist/
 - 设备面板：紧凑，只放标题、常用开关（示范/手部模式/反馈，M1 起）与「打开练琴窗」按钮（M0 先放占位最小按钮，M3 按 `live.*` 规范完善外观与主题）。
 - 练琴窗：`[pcontrol]` 打开子 patcher 的独立窗口，子 patcher 内 `[thispatcher]` 设置 `window flags float, grow` 与初始大小（约 1120×780）；窗口可缩放；关闭窗口不销毁核心状态，重开沿用。
 - v8ui `paint()` 根据当前 `mgraphics.size` 自适应布局；颜色采用可读的深/浅底与角色色（左蓝、右橙、未分灰 + `L`/`R`/无标识），M1 起按 Live 主题做适配。
-- 窗口只通过带选择器的消息（`ylsnap <json>` 等）与核心通信；无阻塞式对话框；状态文案不阻塞操作。
+- 窗口只通过带选择器的消息与核心通信：`ylchart <json>` 仅在可见目标/手部策略变化时发送完整目标清单；逐帧 `ylsnap <json>` 只带状态/计数/设置/track 元数据与 `chartGen`（PERF-03）；界面缺图（代次不一致）时按代次一次性请求 `cmd chart`。无阻塞式对话框；状态文案不阻塞操作。
+- 多轨角色列表分页（CR-10）：按可用宽度分页并在页内截断长轨道名，提供上一页/下一页与页码；所有非弹奏轨在各页可点击，弹奏轨始终禁用角色按钮。
 
 ### 3.7 设置与持久化（M3 定稿，M0/M1 先内存默认值）
 
@@ -146,11 +149,11 @@ dist/
 
 ## 4. 构建与运行
 
-- 构建：`node tools/build.mjs`（零第三方依赖）。产物：
+- 构建：`node tools/build.mjs`（零第三方依赖）。产物（含新鲜度清单 `build/manifest.json`，绑定输入与输出哈希）：
   - `dist/YL-Practice.amxd`：Live 拖入设备链即可加载，自包含。
   - `build/YL-Practice.maxpat` / `build/core.bundle.js` / `build/ui.bundle.js`：可读源码、调试用。
 - `.amxd` 格式：`ampf`(4 字节 "mmmm" 类型，MIDI Effect) + `meta`(4 字节) + `ptch`(UTF-8 patcher JSON + NUL)，小端长度字段。M0 先验证 Live 12.4.3 能加载与保存后回写状态。
-- 测试：`node --test test/` 跑纯逻辑单测；验收 T01–T13 的 Live 操作与真机项记录在 `docs/verification.md`。虚拟输入只覆盖事件路径，手感/延迟以 ASM49 + 实际音源 + 实际缓冲区手测为准。
+- 测试：统一入口 `npm test`（`node tools/verify.mjs`：先重建并写清单，再跑 `test/*.test.js`）；直接 `node --test` 时产物测试会校清单哈希并提示过期。验收 T01–T13 的 Live 操作与真机项记录在 `docs/verification.md`。虚拟输入只覆盖事件路径，手感/延迟以 ASM49 + 实际音源 + 实际缓冲区手测为准。
 
 ## 5. M0 范围与验证项
 

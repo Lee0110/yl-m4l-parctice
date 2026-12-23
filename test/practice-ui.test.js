@@ -185,3 +185,72 @@ test('UI：目标线程等待与循环开启时仍不抛错，循环折返标签
   assert.ok(g.texts.some(t => t.indexOf('低于 C2') >= 0));
   assert.ok(g.texts.some(t => t.indexOf('高于 C6') >= 0));
 });
+
+test('PERF-03 UI：优先使用低频 ylchart 目标缓存；缺图时请求一次，收到后绘制', () => {
+  const { context, g, out } = loadUi();
+  context.ylchart(JSON.stringify({ gen: 1, targets: [[60, 1, 2, 'left'], [64, 2, 3, 'right']] }));
+  const s1 = baseSnap({ chartGen: 1 });
+  delete s1.targetList;
+  feed(context, s1);
+  assert.equal(out.length, 0); // 代次一致，不请求
+  context.paint();
+  assert.ok(g.texts.includes('L'));
+  assert.ok(g.texts.includes('R'));
+  // 新代次快照先到、ylchart 未到：发一次 chart 请求，不重复轰炸
+  g.texts = [];
+  const s2 = baseSnap({ chartGen: 2, visibleTargets: 1, targets: 1 });
+  delete s2.targetList;
+  feed(context, s2);
+  assert.deepEqual(out[out.length - 1], [0, 'cmd', 'chart']);
+  const requests = out.length;
+  feed(context, s2);
+  assert.equal(out.length, requests);
+  context.paint(); // 仍能画旧缓存，不抛错
+  // 新图到达后使用新目标
+  context.ylchart(JSON.stringify({ gen: 2, targets: [[67, 2.5, 3, 'left']] }));
+  g.texts = [];
+  context.paint();
+  assert.equal(context.chartGen, 2);
+  assert.ok(g.texts.includes('L')); // 新目标音块已按角色绘制
+});
+
+test('CR-10 UI：16 轨在缩窄窗口下分页可访问全部允许轨道，弹奏轨不可选，长名称截断仍可点', () => {
+  const { context, g, out } = loadUi([760, 520]);
+  const tracks = [];
+  for (let i = 0; i < 16; i++) {
+    tracks.push({
+      key: 'tk' + i, index: i,
+      name: i === 0 ? '钢琴弹奏轨' : (i === 1 ? '这是一个非常长的左手谱面轨道名称'.repeat(10) : '轨道' + i),
+      role: i === 2 ? 'left' : 'none',
+      isPlayingTrack: i === 0 ? 1 : 0,
+      clips: 0, midiClips: 0,
+    });
+  }
+  feed(context, baseSnap({ tracks }));
+  context.paint();
+  const seen = new Set();
+  let pages = 0;
+  for (let guard = 0; guard < 40; guard++) {
+    pages++;
+    for (const r of context.hitRegions) {
+      if (r.action === 'roleCycle') seen.add(r.a);
+    }
+    const next = context.hitRegions.find(r => r.action === 'roleNext');
+    if (!next) break;
+    clickCenter(context, next);
+    context.paint();
+  }
+  assert.ok(pages > 1, '多轨应分页');
+  for (let i = 1; i < 16; i++) assert.ok(seen.has('tk' + i), '缺少可访问轨道 tk' + i);
+  assert.equal(seen.has('tk0'), false, '弹奏轨不得出现角色按钮');
+  // 长名称被截断仍渲染出按钮
+  assert.ok(g.texts.some(t => t.indexOf('…') >= 0));
+  // 点击某条非弹奏轨仍发送 role 命令
+  const s = baseSnap({ tracks: tracks.slice(0, 4) });
+  feed(context, s);
+  context.paint();
+  const target = context.hitRegions.find(r => r.action === 'roleCycle' && r.a === 'tk2');
+  assert.ok(target);
+  clickCenter(context, target);
+  assert.deepEqual(out[out.length - 1], [0, 'cmd', 'role', 'tk2', 'right']);
+});

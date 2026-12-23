@@ -166,11 +166,13 @@ function arbKey(channel, pitch) {
 /*
  * 现场输入与设备示范音的松音仲裁（PRD v0.2 方案 B）。
  *
- * 对每个 (channel, pitch) 分别计数：
- *  - live: 现场实际按住来源数（Note On vel>0 计增；Note Off / vel0 Note On 计减）
- *  - demo: 设备当前生成的示范按住来源数
- * 只有两边都归零时才向 midiout 发一次 Note Off；否则暂缓。
- * 非重叠时现场 Note Off 原样即时转发。panic 对所有含 demo 的键发 Note Off 并清空计数。
+ * 对每个 (channel, pitch)：
+ *  - liveHeld: 现场输入是否仍按住（Note On vel>0 置真；Note Off / vel0 Note On 置假）
+ *  - demo: 设备当前生成的示范按住来源数（多条示范同音分别计数）
+ * 只有 demo 归零且现场不再按住时才向 midiout 发一次 Note Off；否则暂缓。
+ * 纯现场输入（无示范重叠）时每条现场释放消息按原始字节/力度转发，
+ * 现场同音重复按下再松开也不会被吞；仅与示范重叠时暂缓现场 Note Off。
+ * panic 对所有含 demo 的键发 Note Off 并清空计数。
  */
 class MidiArbiter {
   constructor() {
@@ -185,14 +187,14 @@ class MidiArbiter {
     const k = arbKey(channel, pitch);
     let e = this.byKey.get(k);
     if (!e) {
-      e = { channel: channel & 0x0F, pitch: pitch & 0x7F, live: 0, demo: 0 };
+      e = { channel: channel & 0x0F, pitch: pitch & 0x7F, liveHeld: false, demo: 0 };
       this.byKey.set(k, e);
     }
     return e;
   }
 
   _cleanup(channel, pitch, e) {
-    if (e.live <= 0 && e.demo <= 0) {
+    if (!e.liveHeld && e.demo <= 0) {
       this.byKey.delete(arbKey(channel, pitch));
     }
   }
@@ -200,7 +202,7 @@ class MidiArbiter {
   // 现场 Note On（velocity > 0）。返回需要转发的原始字节数组。
   liveNoteOn(channel, pitch, velocity, rawBytes) {
     const e = this._ensure(channel, pitch);
-    e.live += 1;
+    e.liveHeld = true;
     return rawBytes ? rawBytes.slice() : [0x90 | (channel & 0x0F), pitch & 0x7F, velocity & 0x7F];
   }
 
@@ -208,8 +210,8 @@ class MidiArbiter {
   liveNoteRelease(channel, pitch, rawBytes) {
     const e = this._get(channel, pitch);
     if (!e) return rawBytes ? rawBytes.slice() : [];
-    if (e.live > 0) e.live -= 1;
-    if (e.live === 0 && e.demo === 0) {
+    e.liveHeld = false;
+    if (e.demo === 0) {
       const out = rawBytes ? rawBytes.slice() : [0x80 | (channel & 0x0F), pitch & 0x7F, 0];
       this._cleanup(channel, pitch, e);
       return out;
@@ -230,7 +232,7 @@ class MidiArbiter {
     const e = this._get(channel, pitch);
     if (!e || e.demo <= 0) return [];
     e.demo -= 1;
-    if (e.live === 0 && e.demo === 0) {
+    if (!e.liveHeld && e.demo === 0) {
       this._cleanup(channel, pitch, e);
       return [0x80 | (channel & 0x0F), pitch & 0x7F, 0];
     }
@@ -253,7 +255,7 @@ class MidiArbiter {
   getLivePitches() {
     const set = new Set();
     this.byKey.forEach(function (e) {
-      if (e.live > 0) set.add(e.pitch);
+      if (e.liveHeld) set.add(e.pitch);
     });
     return Array.from(set).sort(function (a, b) { return a - b; });
   }
@@ -268,7 +270,7 @@ class MidiArbiter {
 
   getCounts(channel, pitch) {
     const e = this._get(channel, pitch);
-    return e ? { live: e.live, demo: e.demo } : { live: 0, demo: 0 };
+    return e ? { live: e.liveHeld ? 1 : 0, demo: e.demo } : { live: 0, demo: 0 };
   }
 }
 

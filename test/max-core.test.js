@@ -19,7 +19,7 @@ function loadCore(overrides) {
     is_playing: 1,
     loop: 1,
     loop_start: 4,
-    loop_end: 12,
+    loop_length: 8,
   }, overrides || {});
   class FakeLiveAPI {
     constructor(cb, p) {
