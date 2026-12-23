@@ -257,17 +257,18 @@ function buildWindowPatcher(uiCode) {
     bgcolor: [0.09, 0.10, 0.12, 1.0],
   });
   const v8ui = embeddedV8ui(uiCode, [0.0, 0.0, 1120.0, 780.0]);
+  const inlet = newobj('inlet', [20.0, 750.0, 40.0, 22.0]);
   const rUi = newobj('r ---yl_ui', [20.0, 790.0, 90.0, 22.0]);
   const loadbang = newobj('loadbang', [20.0, 830.0, 60.0, 22.0]);
   const setup = msgbox(
-    'window flags float, window flags grow, window size 80 70 1120 780, window exec',
+    'window flags float, window flags grow, window size 80 70 1200 850, window exec',
     [100.0, 830.0, 380.0, 22.0]
   );
   const thispatcher = newobj('thispatcher', [500.0, 830.0, 80.0, 22.0]);
   const sCmd = newobj('s ---yl_cmd', [120.0, 790.0, 90.0, 22.0]);
 
   patcher.boxes = [
-    { box: v8ui }, { box: rUi }, { box: loadbang }, { box: setup }, { box: thispatcher }, { box: sCmd },
+    { box: inlet }, { box: v8ui }, { box: rUi }, { box: loadbang }, { box: setup }, { box: thispatcher }, { box: sCmd },
   ];
   patcher.lines = [
     patchline(rUi.id, 0, v8ui.id, 0),

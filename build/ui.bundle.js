@@ -477,9 +477,10 @@ function drawHeader(W, H) {
     var right = W - 22;
     var w1 = chip(snap.playing ? '播放中' : '已停止', right, 32, !!snap.playing, C.green);
     right -= w1 + 8;
-    chip(snap.loop ? '循环 开' : '循环 关', right, 32, !!snap.loop, C.accent);
+    var w2 = chip(snap.loop ? '循环 开' : '循环 关', right, 32, !!snap.loop, C.accent);
+    right -= w2 + 14;
     var meta = '预览 ' + snap.previewBeats + ' 拍 · 目标 ' + (snap.visibleTargets || 0) + '/' + (snap.targets || 0);
-    rightTextAt(meta, right - 14, 29, 13, C.muted);
+    rightTextAt(meta, right, 29, 13, C.muted);
   } else {
     rightTextAt('等待 Live 数据…', W - 22, 36, 14, C.muted);
   }

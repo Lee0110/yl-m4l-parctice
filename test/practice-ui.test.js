@@ -28,10 +28,14 @@ function loadUi(size) {
     rectangle() {},
     fill() {},
     stroke() {},
-    move_to() {},
+    move_to(x, y) { this._x = x; this._y = y; },
     line_to() {},
-    show_text(s) { this.texts.push(String(s)); },
+    show_text(s) {
+      this.texts.push(String(s));
+      this.draws.push({ s: String(s), x: this._x, y: this._y, fs: this._fs });
+    },
     redraw() { this.redraws++; },
+    draws: [],
   };
   const context = {
     mgraphics: g,
@@ -253,4 +257,22 @@ test('CR-10 UI：16 轨在缩窄窗口下分页可访问全部允许轨道，弹
   assert.ok(target);
   clickCenter(context, target);
   assert.deepEqual(out[out.length - 1], [0, 'cmd', 'role', 'tk2', 'right']);
+});
+
+test('实际渲染回归：标题栏「预览/目标」元信息不覆盖循环/播放状态 chip', () => {
+  const { context, g } = loadUi();
+  feed(context, baseSnap({ playing: 0, loop: 0 }));
+  context.paint();
+  const width = (d) => d.s.length * d.fs * 0.62;
+  const meta = g.draws.find(d => d.s.indexOf('预览 8 拍') === 0);
+  const loopChip = g.draws.find(d => d.s === '循环 关');
+  const stoppedChip = g.draws.find(d => d.s === '已停止');
+  assert.ok(meta && loopChip && stoppedChip);
+  const chipWidth = (label) => Math.max(86, label.length * 14 * 0.62 + 24);
+  const loopLeft = loopChip.x + width(loopChip) / 2 - chipWidth(loopChip.s) / 2;
+  const stopLeft = stoppedChip.x + width(stoppedChip) / 2 - chipWidth(stoppedChip.s) / 2;
+  assert.ok(meta.x + width(meta) <= loopLeft - 13.5,
+    'meta right ' + (meta.x + width(meta)) + ' must end before loop chip left ' + loopLeft);
+  assert.ok(loopLeft + chipWidth(loopChip.s) <= stopLeft - 7.5,
+    'loop chip right must leave gap before playing chip left');
 });

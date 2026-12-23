@@ -65,6 +65,10 @@ test('产物：核心与窗口嵌入源码为 v8/v8ui 自包含形式', () => {
 
   const win = patcher.boxes.map(b => b.box).find(b => b.patcher);
   assert.equal(win.text, 'p 练琴窗');
+  // 子 patcher 必须显式含 [inlet]，否则 pcontrol → p 练琴窗 的 patchcord 会被 Max
+  // 以 "patchcord inlet out of range: deleting patchcord" 删除，按钮无法开窗（Live 12.4.3 实测）
+  assert.ok(win.patcher.boxes.some(b => b.box.maxclass === 'newobj' && b.box.text === 'inlet'),
+    'window subpatcher must expose an explicit inlet for pcontrol');
   const ui = win.patcher.boxes.map(b => b.box).find(b => b.maxclass === 'v8ui');
   assert.ok(ui, 'v8ui box exists');
   assert.equal(ui.textfile.embed, 1);
@@ -72,6 +76,8 @@ test('产物：核心与窗口嵌入源码为 v8/v8ui 自包含形式', () => {
   const setup = win.patcher.boxes.map(b => b.box).find(b => b.maxclass === 'message');
   assert.match(setup.text, /window flags float/);
   assert.match(setup.text, /window flags grow/);
+  // Max 的 window size 是全局坐标 left top right bottom（不是 left top width height）
+  assert.match(setup.text, /window size 80 70 1200 850/);
 });
 
 test('产物：构建不引用外部 JS 文件或第三方依赖', () => {
