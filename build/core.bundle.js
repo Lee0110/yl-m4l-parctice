@@ -2497,6 +2497,10 @@ function bang() {
   if (lastBeat === null) {
     lastBeat = tr.beat;
     lastBeatChangeMs = now;
+  } else if (!tr.playing) {
+    // 停止期间不统计拍位更新；重置基准，避免长时间停播后的首帧被记成超大 LOM 间隔
+    lastBeat = tr.beat;
+    lastBeatChangeMs = now;
   } else if (tr.beat !== lastBeat) {
     var sdt = now - lastBeatChangeMs;
     win.songUpdates++;

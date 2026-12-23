@@ -145,6 +145,7 @@ test('CR-01：严格 Song（无 loop_end）下 loop=0/1 均正常轮询，loop_l
   assert.equal(snap.loopEnd, 12);
   assert.equal(snap.ticks, 1);
   h.values.loop = 1;
+  h.values.is_playing = 1;
   h.values.current_song_time = 1.25;
   h.clock.now += 20;
   h.context.bang();
@@ -347,4 +348,24 @@ test('PERF-03：目标清单只在变化时发 ylchart，逐帧 ylsnap 不再携
   h.context.cmd('set', 'handMode', 'leftOnly');
   h.values.current_song_time = 0.7; h.clock.now += 20; h.context.bang();
   assert.equal(h.out1.filter(m => m[0] === 'ylchart').length, 1);
+});
+
+test('M0 diag：长时间停播后首次起播的 songAvg/songMax 不混入停播时长', () => {
+  const h = loadHarness();
+  h.context.init();
+  h.context.bang(); // 停在 0
+  h.clock.now += 239000;
+  h.context.bang(); // 停播期间刷新基准并输出诊断
+  h.values.is_playing = 1;
+  h.clock.now += 10;
+  h.context.bang();
+  h.values.current_song_time = 0.05;
+  h.clock.now += 10;
+  h.context.bang();
+  const last = h.posted[h.posted.length - 1];
+  assert.match(last, /\[YL\] diag /);
+  const avg = /songAvg=([\d.]+)/.exec(last);
+  const max = /songMax=([\d.]+)/.exec(last);
+  assert.ok(avg && Number(avg[1]) < 100, last);
+  assert.ok(max && Number(max[1]) < 100, last);
 });
