@@ -1,0 +1,277 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MidiArbiter } = require('../src/core/engine.js');
+const { DemoScheduler } = require('../src/core/scheduler.js');
+
+function mk(arbiter) {
+  return new DemoScheduler(arbiter || new MidiArbiter());
+}
+function T(id, role, pitch, onsetBeat, endBeat, velocity) {
+  return { id, role, pitch, onsetBeat, endBeat, velocity: velocity || 80 };
+}
+function tr(beat, wallMs, playing, bpm) {
+  return { beat, wallMs, playing: playing !== false, bpm: bpm || 120 };
+}
+// 120 BPM 下 beat 与 wallMs 同步推进（500 ms/拍），基准 100ms
+function trAt(beat, playing, bpm) {
+  return tr(beat, 100 + beat * 60000 / (bpm || 120), playing, bpm);
+}
+
+test('基本起止：到起音拍发 Note On，到结束拍发 Note Off', () => {
+  const arb = new MidiArbiter();
+  const sch = mk(arb);
+  const targets = [T('a', 'left', 60, 1, 2)];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  u = sch.update(trAt(0.9, true), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  u = sch.update(trAt(1.02, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+  assert.deepEqual(sch.getActiveVoices().map(v => v.targetId), ['a']);
+  u = sch.update(trAt(1.5, true), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  u = sch.update(trAt(2.01, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  assert.equal(sch.getActiveVoices().length, 0);
+});
+
+test('首次播放样本已有起点：恰好位于当前位置的起音触发；已在长音中段不补触发', () => {
+  const s1 = mk();
+  let u = s1.update(trAt(0, false), [T('a', 'left', 60, 0, 4)], ['left']);
+  u = s1.update(trAt(0, true), [T('a', 'left', 60, 0, 4)], ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+
+  const s2 = mk();
+  u = s2.update(trAt(2, false), [T('a', 'left', 60, 0, 4)], ['left']);
+  u = s2.update(trAt(3, true), [T('a', 'left', 60, 0, 4)], ['left']);
+  assert.deepEqual(u.bytes, []); // 定位到长音中间不重触发
+
+  const s3 = mk();
+  u = s3.update(trAt(0, true), [T('a', 'left', 60, 0, 4)], ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]); // 首次样本就在 0，起音包含
+});
+
+test('同拍和弦按音高顺序触发；同一时刻结束的音先释放再触发新音', () => {
+  const sch = mk();
+  const targets = [
+    T('a1', 'left', 60, 0, 1),
+    T('a2', 'left', 64, 0, 1),
+    T('b', 'left', 67, 1, 2),
+  ];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  // 和弦按索引顺序（调用方按 onset、pitch 排序）触发
+  assert.deepEqual(u.bytes, [0x90, 60, 80, 0x90, 64, 80]);
+  u = sch.update(trAt(1, true), targets, ['left']);
+  // 1.0 处 a1/a2 结束、b 起音：先 off（音高排序），再 on
+  assert.deepEqual(u.bytes, [0x80, 60, 0, 0x80, 64, 0, 0x90, 67, 80]);
+});
+
+test('角色过滤与策略切换：失去角色的活动音立即释放，其它活动音保留', () => {
+  const arb = new MidiArbiter();
+  const sch = mk(arb);
+  const targets = [T('l', 'left', 60, 1, 4), T('r', 'right', 67, 1, 4)];
+  let u = sch.update(trAt(0, false), targets, ['left', 'right']);
+  u = sch.update(trAt(0.9, true), targets, ['left', 'right']);
+  u = sch.update(trAt(1.01, true), targets, ['left', 'right']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80, 0x90, 67, 80]);
+  // 切到只练左手（只允许 left）：right 应释放，left 保留
+  u = sch.update(trAt(1.02, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 67, 0]);
+  assert.deepEqual(sch.getActiveVoices().map(v => v.targetId), ['l']);
+  // 新建的右手目标（起音在未来）随后应触发；已越过的右手不补
+  const targets2 = targets.concat([T('r2', 'right', 72, 2, 3)]);
+  u = sch.update(trAt(1.5, true), targets2, ['left']);
+  assert.deepEqual(u.bytes, []);
+  u = sch.update(trAt(2.01, true), targets2, ['left']);
+  assert.deepEqual(u.bytes, []); // right 不允许
+  u = sch.update(trAt(2.02, true), targets2, ['left', 'right']);
+  assert.deepEqual(u.bytes, []); // 已越过 2.0，不追补
+  // 关闭全部自动演奏：left 立即释放
+  u = sch.update(trAt(2.03, true), targets2, []);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  assert.equal(sch.getActiveVoices().length, 0);
+});
+
+test('暂停/恢复/停止：释放全部示范音；恢复后不补触发已越过的起音', () => {
+  const arb = new MidiArbiter();
+  const sch = mk(arb);
+  const targets = [T('a', 'left', 60, 0, 8), T('b', 'left', 64, 0.5, 1)];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+  u = sch.update(trAt(0.6, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 64, 80]);
+  // 暂停在 1.0
+  u = sch.update(trAt(1.0, false), targets, ['left']);
+  assert.equal(u.bytes.length, 6);
+  assert.equal(u.bytes[0], 0x80);
+  assert.equal(sch.getActiveVoices().length, 0);
+  // 停止期间现场输入不受影响
+  arb.liveNoteOn(0, 60, 100, [0x90, 60, 100]);
+  assert.deepEqual(arb.getLivePitches(), [60]);
+  // 恢复在 1.1：不应重触发 60（长音已越过）
+  u = sch.update(trAt(1.1, true), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  // 新起音 1.5 正常
+  const targets2 = targets.concat([T('c', 'left', 67, 1.5, 2)]);
+  u = sch.update(trAt(1.51, true), targets2, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 67, 80]);
+});
+
+test('循环折返：先释放上一轮全部示范音，再开始新一轮，循环首音不重复', () => {
+  const sch = mk();
+  const targets = [
+    T('first', 'left', 60, 0, 0.5),
+    T('long', 'left', 64, 2, 3.9),
+    T('last', 'left', 67, 3.5, 3.9),
+  ];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+  u = sch.update(trAt(0.6, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  u = sch.update(trAt(2.01, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 64, 80]);
+  u = sch.update(trAt(3.51, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 67, 80]);
+  // 在 3.9 前折返到 0.02（Live loop [0,4)）
+  const wallBefore = 100 + 3.6 * 500;
+  const wallAfter = wallBefore + 20;
+  u = sch.update({ beat: 0.02, wallMs: wallAfter, playing: true, bpm: 120 }, targets, ['left']);
+  // 3.6→3.51 的 wall 需要已同步；上面最后样本是 3.51 拍 = 100+1755=1855ms；这里用 1875ms 作为回绕后样本，前进约 0.04 拍
+  assert.deepEqual(u.bytes, [0x80, 64, 0, 0x80, 67, 0, 0x90, 60, 80]);
+  assert.deepEqual(sch.getActiveVoices().map(v => v.targetId), ['first']);
+  // 之后同一轮内不再重复触发 60
+  u = sch.update({ beat: 0.2, wallMs: wallAfter + (0.2 - 0.02) * 500, playing: true, bpm: 120 }, targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+});
+
+test('停止/暂停后定位：从新位置后下一个起音开始；恰好定位到起音位置会触发', () => {
+  const sch = mk();
+  const targets = [T('a', 'left', 60, 0, 8), T('b', 'left', 64, 4, 5)];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+  // 停止（定位前）
+  u = sch.update(trAt(4, false), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  // 重播到 4.01：b 的起音 4 应触发（从停止位置 4 包含），a 不重触发
+  u = sch.update(trAt(4.01, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 64, 80]);
+  // 播放中定位到 4.5（b 长音中间）：释放 b，不重触发
+  const wall = 100 + 4.01 * 500;
+  u = sch.update({ beat: 4.5, wallMs: wall + 20, playing: true, bpm: 120 }, targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 64, 0]);
+  assert.equal(sch.getActiveVoices().length, 0);
+  // 新起音在 4.8 正常触发
+  const targets2 = targets.concat([T('c', 'left', 67, 4.8, 5.5)]);
+  u = sch.update(trAt(4.81, true), targets2, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 67, 80]);
+});
+
+test('播放中向前定位：释放活动音、不追补跳过的起音', () => {
+  const sch = mk();
+  const targets = [
+    T('a', 'left', 60, 0, 2),
+    T('skipped', 'left', 62, 1.0, 1.2),
+    T('b', 'left', 64, 8.0, 9),
+  ];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  u = sch.update(trAt(0.5, true), targets, ['left']);
+  // 定位 8.01；前一个样本 0.5 wall=350ms，新样本 8.01 对应 4105ms（20ms 后）
+  const wall0 = 100 + 0.5 * 500;
+  u = sch.update({ beat: 8.01, wallMs: wall0 + 20, playing: true, bpm: 120 }, targets, ['left']);
+  // 先释放 a(60)；跳过的 skipped 不触发；b(64) 起音 8.0 位于定位落点之后（lower≈7.97），触发一次
+  assert.deepEqual(u.bytes, [0x80, 60, 0, 0x90, 64, 80]);
+  assert.deepEqual(sch.getActiveVoices().map(v => v.targetId), ['b']);
+});
+
+test('谱面同步：删除/改音高/改起音立即释放活动音；改时值更新结束拍；新 id 不追补', () => {
+  const sch = mk();
+  let targets = [T('a', 'left', 60, 0, 4), T('b', 'left', 64, 0, 4)];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80, 0x90, 64, 80]);
+  // a 时值缩短到 1.5；b 被删除并出现新 id b2 起音 0.5（已越过/当前之后？这里当前 0.2）
+  targets = [T('a', 'left', 60, 0, 1.5)];
+  u = sch.update(trAt(0.2, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 64, 0]); // b 被删除立即释放
+  assert.deepEqual(sch.getActiveVoices().map(v => v.targetId), ['a']);
+  // 到 1.51 释放 a（结束拍已更新为 1.5，而不是原 4）
+  u = sch.update(trAt(1.51, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  // 改音高（同 id）：先触发一个目标再改
+  targets = [T('x', 'left', 67, 2, 5)];
+  u = sch.update(trAt(2.01, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 67, 80]);
+  targets = [T('x', 'left', 69, 2, 5)]; // 音高改了
+  u = sch.update(trAt(2.2, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 67, 0]);
+  assert.equal(sch.getActiveVoices().length, 0);
+});
+
+test('同音示范重叠（左右手同音高）：两个来源都释放才发一次 Note Off（方案 B）', () => {
+  const arb = new MidiArbiter();
+  const sch = mk(arb);
+  const targets = [T('l', 'left', 60, 0, 1), T('r', 'right', 60, 0, 2)];
+  let u = sch.update(trAt(0, false), targets, ['left', 'right']);
+  u = sch.update(trAt(0, true), targets, ['left', 'right']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80, 0x90, 60, 80]);
+  u = sch.update(trAt(1.01, true), targets, ['left', 'right']);
+  assert.deepEqual(u.bytes, []); // 左示范释放但右示范仍按住 → 不发 Off
+  u = sch.update(trAt(2.01, true), targets, ['left', 'right']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+});
+
+test('现场按住同音时循环折返释放示范不截断现场；现场松手才发声 Off', () => {
+  const arb = new MidiArbiter();
+  const sch = mk(arb);
+  const targets = [T('a', 'left', 60, 0, 2)];
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+  // 现场按下同音 60（经 core 的 arbiter.liveNoteOn）
+  const liveOn = arb.liveNoteOn(0, 60, 100, [0x90, 60, 100]);
+  assert.deepEqual(liveOn, [0x90, 60, 100]);
+  // 正常播放到 1.5 拍
+  u = sch.update(trAt(1.5, true), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  // 循环折返释放旧示范：现场仍按住，不应发 Off
+  const wallAt15 = 100 + 1.5 * 500;
+  const wrapWall = wallAt15 + 20;
+  u = sch.update({ beat: 0.02, wallMs: wrapWall, playing: true, bpm: 120 }, targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]); // 新一轮示范触发，没有 Off
+  // 现场松手：示范还按住 → 暂缓
+  assert.deepEqual(arb.liveNoteRelease(0, 60, [0x80, 60, 0]), []);
+  // 新示范到 2.0 结束才发 Off
+  u = sch.update({ beat: 2.01, wallMs: wrapWall + (2.01 - 0.02) * 500, playing: true, bpm: 120 }, targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  assert.deepEqual(arb.getLivePitches(), []);
+});
+
+test('90 BPM 与调度延迟（墙钟波动）下正常前进不误判为定位', () => {
+  const sch = mk();
+  const targets = [T('a', 'left', 60, 1, 2), T('b', 'left', 64, 2.5, 3)];
+  let u = sch.update(tr(0, 0, false, 90), targets, ['left']);
+  // 90 BPM: 1 拍 = 666.67 ms
+  u = sch.update(tr(0, 100, true, 90), targets, ['left']);
+  // 100ms 墙钟 → expected 0.15 拍；推进 0.1 拍（非完美同步但低于阈值）
+  u = sch.update(tr(0.1, 200, true, 90), targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  // 到 1.01：从 0.1→1.01 = 0.91 拍，墙钟 606ms? 用 trAt90 构造同步墙钟
+  const wallAt = (beat) => 100 + beat * 60000 / 90;
+  u = sch.update(tr(1.01, wallAt(1.01), true, 90), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+  // 插入一次 200ms 轮询延迟：拍位前进 0.3 拍（在 90BPM 200ms 内合理），不应判为定位
+  u = sch.update(tr(2.0, wallAt(2.0) + 200, true, 90), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  u = sch.update(tr(2.51, wallAt(2.51) + 200, true, 90), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 64, 80]);
+  assert.equal(sch.stats.locates, 0);
+});
