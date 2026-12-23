@@ -1,6 +1,6 @@
 # YL 练琴（Max for Live 练琴设备）
 
-> 当前状态：**评审 2026-12-23-01 的 CR-01～CR-11 已修复，离线 110 条 Node 测试通过；Live 12.4.3 已实际加载 `.amxd`、打开中文练琴窗、按轨道设左手角色、从 Arrangement 读取 3 个音符并跑出 3 次示范起音/释音计数（最终活动示范 0）**。Live 实测又发现并修复了窗口 `pcontrol` inlet、窗口边界、标题重叠和停播诊断间隔问题。**仍未接 ASM49/音源做真实发声、直通延迟、命中反馈、循环 20 轮与 CPU 对照，M2/M3 功能尚未实现**。功能范围以 [PRD](./PRD.md) 为准，架构见 [design.md](./design.md)，真实数据与限制见 [verification.md](./verification.md) §4。
+> 当前状态：**v0.1 第一版可用，交付提交见 git 历史。** 离线 **110 条 Node 测试全部通过**；`YL-Practice.amxd` 可在 Live 12 Suite 12.4.3 加载，能读取 Arrangement 左右手谱面、显示 49 键瀑布、播放示范并经 ASM49/音源现场使用。已修复窗口打开/边界、标题布局、停播诊断间隔及 MIDI/LOM 异常边界；用户已用“今日练琴 MIDI”+ ASM49 实际试玩，反馈主路径正常。完整性能对照、持久化/主题和后续里程碑见 [PRD](./PRD.md)、设计 [design.md](./design.md) 与验证记录 [verification.md](./verification.md)。
 
 ## 构建与测试
 
@@ -43,7 +43,7 @@ M0 的已知待验证项见 [verification.md](./verification.md) §3；在 M0 �
 - 练琴窗纯视图模型：49 键几何、瀑布音块、循环预览与折返线、越界提示
 - `PracticeEngine` 内存状态机将以上逻辑与来源计数仲裁编排在一起
 
-这些逻辑由 `max-core.js` 与 `practice-ui.js` M1 代码接入：Node VM 假 Live Set 跑通“配角色 → 播放 → 示范 → 现场命中”；真实 Live 已跑通“加载 → 开窗 → 配角色 → 读 3 个 Arrangement 音符 → 播放显示目标块 → 3 次示范起音/释音计数归零”。**仍未验证真实音源发声/听感、ASM49、现场命中、Loop/定位/改谱闭环；真机性能只有单实例基线，尚无优化前后同工程对照**。设置持久化、轨道身份跨 Set 恢复/缺失提示、Live 原生参数外观与主题适配仍属 M3/后续范围，尚未实现。
+这些逻辑由 `max-core.js` 与 `practice-ui.js` 代码接入：Node VM 假 Live Set 跑通“配角色 → 播放 → 示范 → 现场命中”；真实 Live 已跑通加载、开窗、读 Arrangement 音符、显示目标块与示范计数归零，用户也已用 ASM49 和钢琴音源实际使用。v0.1 尚未包含跨 Set 设置持久化、轨道身份待确认、完整评分与主题适配；性能数据是离线模拟与单实例基线，不是完整 T02–T13 对照报告。
 
 ## 规划中的范围（M1–M3）
 
