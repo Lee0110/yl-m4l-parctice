@@ -1,13 +1,13 @@
 # YL 练琴（Max for Live 练琴设备）
 
-> 当前状态：**评审 2026-12-23-01 的 CR-01～CR-11 已修复，离线 108 条 Node 测试通过；Live 内实测尚未完成**。桌面控制授权已获准，但 Live 操作在把 `dist` 加入浏览器前被 macOS 锁屏中断（`SESSION_LOCKED`），设备尚未加载，界面/音源/真机均未验证。功能范围与验收以 [PRD](./PRD.md) 为准，架构见 [design.md](./design.md)，实测记录与阻塞见 [verification.md](./verification.md)。
+> 当前状态：**评审 2026-12-23-01 的 CR-01～CR-11 已修复，离线 110 条 Node 测试通过；Live 12.4.3 已实际加载 `.amxd`、打开中文练琴窗、按轨道设左手角色、从 Arrangement 读取 3 个音符并跑出 3 次示范起音/释音计数（最终活动示范 0）**。Live 实测又发现并修复了窗口 `pcontrol` inlet、窗口边界、标题重叠和停播诊断间隔问题。**仍未接 ASM49/音源做真实发声、直通延迟、命中反馈、循环 20 轮与 CPU 对照，M2/M3 功能尚未实现**。功能范围以 [PRD](./PRD.md) 为准，架构见 [design.md](./design.md)，真实数据与限制见 [verification.md](./verification.md) §4。
 
 ## 构建与测试
 
 环境：Node.js 24+（仅用于构建/单测，设备运行不依赖 Node）。
 
 ```bash
-npm test                      # 统一入口：先重建产物并写 build/manifest.json，再跑 108 条测试
+npm test                      # 统一入口：先重建产物并写 build/manifest.json，再跑 110 条测试
 npm run build                 # 仅生成 build/YL-Practice.maxpat、dist/YL-Practice.amxd 与清单
 node --test test/*.test.js    # 仅跑测试（直接运行时产物哈希清单会提示过期产物）
 ```
@@ -17,7 +17,7 @@ node --test test/*.test.js    # 仅跑测试（直接运行时产物哈希清单
 - `dist/YL-Practice.amxd`：可拖入 Live 的 Max for Live MIDI Effect（自包含嵌入 JS，无外部依赖）。
 - `build/YL-Practice.maxpat`：可阅读/调试的 patcher 源。
 
-## 当前已写好的内容（待 Live 实测）
+## 当前已写好的内容（部分已 Live 实测）
 
 - 主 patcher：`midiin → v8(engine + max-core) → midiout` 逐字节转发，含来源计数仲裁（方案 B：同音重叠时最后松开的来源才发 Note Off）。
 - 设备面板：标题、提示、圆点按钮；点击按钮经 `pcontrol` 打开浮动子 patcher「练琴窗」。
@@ -43,7 +43,7 @@ M0 的已知待验证项见 [verification.md](./verification.md) §3；在 M0 �
 - 练琴窗纯视图模型：49 键几何、瀑布音块、循环预览与折返线、越界提示
 - `PracticeEngine` 内存状态机将以上逻辑与来源计数仲裁编排在一起
 
-这些逻辑已由 `max-core.js` 与 `practice-ui.js` M1 代码接入，并在 Node VM 的假 Live Set 中跑通“配角色 → 播放 → 示范 → 现场命中”；但 **Live 加载、实际 LOM 读取、浮窗绘制/点击、音源发声与真机性能全部待实测**。离线性能对比（Node 模拟，不是 Live 数据）见 [verification.md](./verification.md) §3。设置持久化、轨道身份跨 Set 恢复/缺失提示、Live 原生参数外观与主题适配仍属 M3/后续范围，尚未实现。
+这些逻辑由 `max-core.js` 与 `practice-ui.js` M1 代码接入：Node VM 假 Live Set 跑通“配角色 → 播放 → 示范 → 现场命中”；真实 Live 已跑通“加载 → 开窗 → 配角色 → 读 3 个 Arrangement 音符 → 播放显示目标块 → 3 次示范起音/释音计数归零”。**仍未验证真实音源发声/听感、ASM49、现场命中、Loop/定位/改谱闭环；真机性能只有单实例基线，尚无优化前后同工程对照**。设置持久化、轨道身份跨 Set 恢复/缺失提示、Live 原生参数外观与主题适配仍属 M3/后续范围，尚未实现。
 
 ## 规划中的范围（M1–M3）
 
