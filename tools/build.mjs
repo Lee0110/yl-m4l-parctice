@@ -8,7 +8,7 @@
  * 生成自包含的 build/YL-Practice.maxpat 与 dist/YL-Practice.amxd。
  *
  * .amxd 容器（结构核对自 Live 12 Suite 随附 .amxd 示例与产物静态解析；
- * Live 实例内实际加载结果见 docs/verification.md）：
+ * Live 实例内实际加载结果见 docs/01-m4l-practice-device/verification.md）：
  *   "ampf" + u32le(4) + "mmmm"             设备类型：MIDI Effect
  *   "meta" + u32le(4) + u32le(0)
  *   "ptch" + u32le(len) + patcher JSON + NUL
@@ -33,18 +33,22 @@ function read(file) {
 }
 
 function stripNodeOnlyBlocks(src) {
-  return src.replace(/\/\* NODE_DEPS_START[\s\S]*?NODE_DEPS_END \*\//g, '');
+  // 整行（含缩进和换行）去除 Node 单测依赖块，避免嵌入包留下行尾空白。
+  return src.replace(/^[ \t]*\/\* NODE_DEPS_START[\s\S]*?NODE_DEPS_END \*\/[ \t]*\r?\n?/gm, '');
 }
 
 function bundleCore() {
   const parts = [
     ['engine.js', path.join(SRC, 'core', 'engine.js')],
     ['policy.js', path.join(SRC, 'core', 'policy.js')],
+    ['settings-state.js', path.join(SRC, 'core', 'settings-state.js')],
     ['score.js', path.join(SRC, 'core', 'score.js')],
+    ['target-index.js', path.join(SRC, 'core', 'target-index.js')],
+    ['score-sync.js', path.join(SRC, 'core', 'score-sync.js')],
     ['scheduler.js', path.join(SRC, 'core', 'scheduler.js')],
     ['judge.js', path.join(SRC, 'core', 'judge.js')],
     ['practice-engine.js', path.join(SRC, 'core', 'practice-engine.js')],
-    ['view-model.js', path.join(SRC, 'core', 'view-model.js')],
+    ['runtime-guard.js', path.join(SRC, 'core', 'runtime-guard.js')],
     ['lom-snapshot.js', path.join(SRC, 'core', 'lom-snapshot.js')],
     ['lom-gateway.js', path.join(SRC, 'core', 'lom-gateway.js')],
   ];
@@ -121,6 +125,24 @@ function liveComment(text, rect, presRect, extra) {
     presentation: 1,
     presentation_rect: presRect,
     textjustification: 0,
+  }, extra || {});
+}
+
+function liveText(text, rect, presRect, mode, extra) {
+  return Object.assign({
+    id: newId(),
+    maxclass: 'live.text',
+    mode: mode === 1 ? 1 : 0,
+    text: text,
+    texton: text,
+    numinlets: 1,
+    numoutlets: 2,
+    outlettype: ['', ''],
+    patching_rect: rect,
+    presentation: 1,
+    presentation_rect: presRect,
+    parameter_enable: 0,
+    fontsize: 12.0,
   }, extra || {});
 }
 
@@ -266,15 +288,18 @@ function buildWindowPatcher(uiCode) {
   );
   const thispatcher = newobj('thispatcher', [500.0, 830.0, 80.0, 22.0]);
   const sCmd = newobj('s ---yl_cmd', [120.0, 790.0, 90.0, 22.0]);
+  const uiHelloMsg = msgbox('uiHello', [100.0, 870.0, 120.0, 22.0]);
 
   patcher.boxes = [
-    { box: inlet }, { box: v8ui }, { box: rUi }, { box: loadbang }, { box: setup }, { box: thispatcher }, { box: sCmd },
+    { box: inlet }, { box: v8ui }, { box: rUi }, { box: loadbang }, { box: setup }, { box: thispatcher }, { box: sCmd }, { box: uiHelloMsg },
   ];
   patcher.lines = [
     patchline(rUi.id, 0, v8ui.id, 0),
     patchline(v8ui.id, 0, sCmd.id, 0),
     patchline(loadbang.id, 0, setup.id, 0),
     patchline(setup.id, 0, thispatcher.id, 0),
+    patchline(loadbang.id, 0, uiHelloMsg.id, 0),
+    patchline(uiHelloMsg.id, 0, sCmd.id, 0),
   ];
   return patcher;
 }
@@ -289,19 +314,50 @@ function buildDevicePatcher(coreCode, uiCode) {
 
   // --- non-presentation DSP/MIDI graph ---
   const midiin = newobj('midiin', [40.0, 60.0, 50.0, 22.0], { outlettype: ['int'], numoutlets: 1 });
-  const core = embeddedV8(coreCode, [160.0, 60.0, 180.0, 22.0], 2, 1);
+  const core = embeddedV8(coreCode, [160.0, 60.0, 180.0, 22.0], 5, 1);
   const midiout = newobj('midiout', [420.0, 60.0, 54.0, 22.0], { numinlets: 1, numoutlets: 0, outlettype: [] });
   const sUi = newobj('s ---yl_ui', [420.0, 100.0, 90.0, 22.0], { numinlets: 1, numoutlets: 0, outlettype: [] });
   const metro = newobj('metro 5', [160.0, 110.0, 70.0, 22.0], { numinlets: 2, numoutlets: 1, outlettype: ['bang'] });
-  const startMsg = msgbox('1', [40.0, 110.0, 40.0, 22.0]);
-  const loadbang = newobj('loadbang', [40.0, 150.0, 56.0, 22.0], { outlettype: ['bang'] });
   const thisDevice = newobj('live.thisdevice', [160.0, 150.0, 86.0, 22.0], {
     numinlets: 1, numoutlets: 3, outlettype: ['bang', 'int', 'int'],
   });
   const initMsg = msgbox('init', [260.0, 150.0, 40.0, 22.0]);
+  const enabledSel = newobj('select 0 1', [80.0, 190.0, 70.0, 22.0], { numinlets: 1, numoutlets: 2, outlettype: ['bang', 'bang'] });
+  const hostOffMsg = msgbox('hostActive 0', [40.0, 225.0, 90.0, 22.0]);
+  const hostOnMsg = msgbox('hostActive 1', [145.0, 225.0, 90.0, 22.0]);
+  const closeBang = newobj('closebang', [260.0, 225.0, 80.0, 22.0]);
+  const hostCloseMsg = msgbox('hostClose', [360.0, 225.0, 90.0, 22.0]);
   const rCmd = newobj('r ---yl_cmd', [340.0, 190.0, 90.0, 22.0], { numinlets: 0, numoutlets: 1 });
+
+  // Persisted state: pattrstorage is a Stored Only Blob parameter in Live;
+  // it stores the pattr dictionary/symbol state, not live notes or animation state.
+  const pattr = newobj('pattr yl_state @autorestore 1 @save 1', [40.0, 270.0, 180.0, 22.0], {
+    numinlets: 1, numoutlets: 2, outlettype: ['', ''],
+  });
+  const pattrStorage = newobj('pattrstorage yl_store @parameter_enable 1 @autorestore 1 @save 1', [40.0, 305.0, 280.0, 22.0], {
+    numinlets: 1, numoutlets: 2, outlettype: ['', ''],
+    saved_object_attributes: { parameter_enable: 1, parameter_mappable: 0, client_rect: [4, 44, 358, 172], storage_rect: [583, 69, 1034, 197] },
+    // Live 生成的 Blob 参数形态：Initial Enable + pattrstorage initial blob；Stored Only/不可见。
+    saved_attribute_attributes: {
+      valueof: {
+        parameter_initial: [{ pattrstorage: { name: 'yl_store', slots: {} } }],
+        parameter_initial_enable: 1,
+        parameter_invisible: 1,
+        parameter_longname: 'YL 状态',
+        parameter_shortname: 'YL 状态',
+        parameter_modmode: 0,
+        parameter_type: 3,
+      },
+    },
+  });
+  const prependState = newobj('prepend ylState', [260.0, 270.0, 130.0, 22.0], { numinlets: 1, numoutlets: 1 });
+
+  // Device-panel routing: core outlet 4 -> ylRoute/ylDemo/ylOpen.
+  const routeDev = newobj('route ylRoute ylDemo ylOpen', [40.0, 350.0, 210.0, 22.0], {
+    numinlets: 1, numoutlets: 3, outlettype: ['', '', ''],
+  });
+
   // --- window opening chain ---
-  const openMsg = msgbox('open', [40.0, 240.0, 46.0, 22.0]);
   const pcontrol = newobj('pcontrol', [110.0, 240.0, 58.0, 22.0]);
   const windowPatcher = buildWindowPatcher(uiCode);
   const winBox = {
@@ -316,27 +372,49 @@ function buildDevicePatcher(coreCode, uiCode) {
     patcher: windowPatcher,
   };
 
-  // --- presentation (compact device panel) ---
-  const title = liveComment('YL 练琴', [300.0, 20.0, 120.0, 20.0], [14.0, 10.0, 130.0, 20.0]);
-  const openLabel = liveComment('练琴窗', [300.0, 52.0, 120.0, 20.0], [56.0, 46.0, 130.0, 20.0]);
-  const openBtn = buttonBox([40.0, 320.0, 28.0, 28.0], [14.0, 42.0, 30.0, 30.0]);
-  const hint = liveComment('M0 · 直通 / 浮窗 / LOM 轮询', [300.0, 82.0, 220.0, 18.0], [14.0, 80.0, 210.0, 18.0]);
+  // --- presentation (compact native device panel; theme follows Live) ---
+  const openBtn = liveText('打开练琴窗', [640.0, 20.0, 120.0, 32.0], [14.0, 12.0, 118.0, 32.0], 0);
+  const demoBtn = liveText('示范', [640.0, 60.0, 46.0, 28.0], [140.0, 14.0, 38.0, 28.0], 1);
+  const panicBtn = liveText('急停', [640.0, 100.0, 46.0, 28.0], [186.0, 14.0, 38.0, 28.0], 0);
+  const routeLabel = liveComment('', [640.0, 140.0, 220.0, 22.0], [14.0, 54.0, 210.0, 20.0]);
+  const openMsg = msgbox('openRequest', [700.0, 200.0, 120.0, 22.0]);
+  const demoMsg = msgbox('devDemo $1', [640.0, 60.0, 120.0, 22.0]);
+  const panicMsg = msgbox('cmd panic', [640.0, 100.0, 120.0, 22.0]);
 
-  patcher.boxes = [midiin, core, midiout, sUi, metro, startMsg, loadbang, thisDevice, initMsg, rCmd,
-    openMsg, pcontrol, winBox, title, openLabel, openBtn, hint].map(function (b) { return { box: b }; });
+  patcher.boxes = [midiin, core, midiout, sUi, metro, thisDevice, initMsg,
+    enabledSel, hostOffMsg, hostOnMsg, closeBang, hostCloseMsg, rCmd,
+    pattr, pattrStorage, prependState, routeDev, pcontrol, winBox,
+    openBtn, demoBtn, panicBtn, routeLabel, openMsg, demoMsg, panicMsg].map(function (b) { return { box: b }; });
 
   patcher.lines = [
     patchline(midiin.id, 0, core.id, 0),
     patchline(core.id, 0, midiout.id, 0),
     patchline(core.id, 1, sUi.id, 0),
-    patchline(loadbang.id, 0, startMsg.id, 0),
-    patchline(startMsg.id, 0, metro.id, 0),
+    patchline(core.id, 2, metro.id, 0),
     patchline(metro.id, 0, core.id, 0),
+    patchline(core.id, 3, pattr.id, 0),
+    patchline(pattr.id, 0, prependState.id, 0),
+    patchline(prependState.id, 0, core.id, 0),
+    patchline(core.id, 4, routeDev.id, 0),
+    patchline(routeDev.id, 0, routeLabel.id, 0),
+    patchline(routeDev.id, 1, demoBtn.id, 0),
+    patchline(routeDev.id, 2, pcontrol.id, 0),
     patchline(thisDevice.id, 0, initMsg.id, 0),
     patchline(initMsg.id, 0, core.id, 0),
+    patchline(thisDevice.id, 1, enabledSel.id, 0),
+    patchline(enabledSel.id, 0, hostOffMsg.id, 0),
+    patchline(enabledSel.id, 1, hostOnMsg.id, 0),
+    patchline(hostOffMsg.id, 0, core.id, 0),
+    patchline(hostOnMsg.id, 0, core.id, 0),
+    patchline(closeBang.id, 0, hostCloseMsg.id, 0),
+    patchline(hostCloseMsg.id, 0, core.id, 0),
     patchline(rCmd.id, 0, core.id, 0),
     patchline(openBtn.id, 0, openMsg.id, 0),
-    patchline(openMsg.id, 0, pcontrol.id, 0),
+    patchline(openMsg.id, 0, core.id, 0),
+    patchline(demoBtn.id, 0, demoMsg.id, 0),
+    patchline(demoMsg.id, 0, core.id, 0),
+    patchline(panicBtn.id, 0, panicMsg.id, 0),
+    patchline(panicMsg.id, 0, core.id, 0),
     patchline(pcontrol.id, 0, winBox.id, 0),
   ];
 

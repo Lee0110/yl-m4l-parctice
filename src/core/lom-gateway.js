@@ -12,10 +12,28 @@
  * 同时在一次读取内复用同一路径的 LiveAPI 对象。
  */
 
-function toNum(v, fallback) {
-  if (Array.isArray(v)) v = v[0];
+function strictLomNumber(v, what) {
+  if (Array.isArray(v)) {
+    if (!v.length) throw new Error(what + ': empty LiveAPI result');
+    v = v[0];
+  }
+  if (v === undefined || v === null || v === '') {
+    throw new Error(what + ': missing LiveAPI value');
+  }
   var n = Number(v);
-  return isFinite(n) ? n : fallback;
+  if (!isFinite(n)) throw new Error(what + ': non-numeric LiveAPI value ' + String(v));
+  return n;
+}
+
+function strictLomString(v, what) {
+  if (Array.isArray(v)) {
+    if (!v.length) throw new Error(what + ': empty LiveAPI result');
+    v = v[0];
+  }
+  if (v === undefined || v === null) {
+    throw new Error(what + ': missing LiveAPI string');
+  }
+  return String(v);
 }
 
 /*
@@ -87,21 +105,24 @@ MaxLomGateway.prototype.endRead = function () {
 
 MaxLomGateway.prototype.getCount = function (path, child) {
   var api = this._api(path);
-  return toNum(api.getcount(child), 0);
+  return strictLomNumber(api.getcount(child), 'getcount ' + path + '/' + child);
 };
 
 MaxLomGateway.prototype.getNumber = function (path, prop) {
   var api = this._api(path);
-  return toNum(api.get(prop), 0);
+  return strictLomNumber(api.get(prop), 'get ' + path + '.' + prop);
 };
 
 MaxLomGateway.prototype.getString = function (path, prop) {
   var api = this._api(path);
   var v;
-  if (typeof api.getstring === 'function') v = api.getstring(prop);
-  else v = api.get(prop);
-  if (Array.isArray(v)) v = v[0];
-  return (v === undefined || v === null) ? '' : String(v);
+  try {
+    if (typeof api.getstring === 'function') v = api.getstring(prop);
+    else v = api.get(prop);
+  } catch (e) {
+    throw new Error('getstring ' + path + '.' + prop + ': ' + String((e && e.message) || e));
+  }
+  return strictLomString(v, 'getstring ' + path + '.' + prop);
 };
 
 MaxLomGateway.prototype.getObjectId = function (path) {

@@ -38,16 +38,32 @@ test('40–150 ms 给早晚方向；边界 150ms 仍提示，超出不提示', (
   assert.equal(r.kind, 'early');
   assert.ok(Math.abs(r.deltaMs + 100) < 1e-6);
   assert.ok(Math.abs(r.measuredMs + 100) < 1e-6);
-  // 边界 -150ms → 0.3 拍 early
+  // 边界 -150ms → 0.3 拍 early（accent）
   r = j.evaluate(input(60, 1.7, { targets: [t] }));
   assert.equal(r.kind, 'early');
-  // 超出 -150ms：+0.3001 拍之前
+  assert.equal(r.accent, true);
+  // 超出 -150ms 但在 -400ms 内：只给向上双折角，不记命中、不算 accent
   r = j.evaluate(input(60, 1.6999, { targets: [t] }));
+  assert.equal(r.kind, 'early');
+  assert.equal(r.accent, false);
+  assert.equal(j.hitIds.size, 0);
+  // -400ms 下界仍是 early；更早为 none
+  r = j.evaluate(input(60, 1.2, { targets: [t] }));
+  assert.equal(r.kind, 'early');
+  assert.equal(r.accent, false);
+  r = j.evaluate(input(60, 1.1999, { targets: [t] }));
   assert.equal(r.kind, 'none');
-  // +150ms 边界
+  // +150ms 边界 late（accent）
   r = j.evaluate(input(60, 2.3, { targets: [t] }));
   assert.equal(r.kind, 'late');
+  assert.equal(r.accent, true);
+  // 过晚但长音仍在持续：只给 soft late 向下折角，不命中
   r = j.evaluate(input(60, 2.3001, { targets: [t] }));
+  assert.equal(r.kind, 'late');
+  assert.equal(r.accent, false);
+  assert.equal(r.overlapLate, true);
+  // 长音结束后再超出窗口：无提示
+  r = j.evaluate(input(60, 3.3001, { targets: [t] }));
   assert.equal(r.kind, 'none');
 });
 
@@ -69,9 +85,12 @@ test('同音高取最近的目标起音；不同音高不匹配；其它已命�
   let r = j.evaluate(input(60, 3.06, { targets: [t3, t2, t1] }));
   assert.equal(r.targetId, 'b'); // 距 t2 +0.06 拍(+30ms) hit，距 t1 1.06 拍
   assert.equal(r.kind, 'hit');
-  // b 已消耗；下一次按 60 在 2.5 拍，距 a 0.5 拍(250ms)>150ms → none
+  // b 已消耗；下一次按 60 在 2.5 拍，距 a 0.5 拍(250ms)>150ms 且 a 仍在持续：
+  // PRD2 只给无闪光的向下折角（soft late），不算命中也不消耗目标
   r = j.evaluate(input(60, 2.5, { targets: [t1, t2] }));
-  assert.equal(r.kind, 'none');
+  assert.equal(r.kind, 'late');
+  assert.equal(r.accent, false);
+  assert.equal(r.overlapLate, true);
   // 回到 2.0 命中 a
   r = j.evaluate(input(60, 2.0, { targets: [t1, t2] }));
   assert.equal(r.targetId, 'a');
@@ -93,10 +112,12 @@ test('延迟校准：正值 = 现场听起来偏晚，判定时从实测偏差�
   assert.equal(r.kind, 'hit');
   assert.ok(Math.abs(r.deltaMs - 30) < 1e-6);
   assert.ok(Math.abs(r.measuredMs - 60) < 1e-6);
-  // 校准过大反向超出 → none（+60 - 220 = -160，超 150）
+  // 校准过大反向超出早晚窗：+60 - 220 = -160ms，PRD2 进入 -400ms 提前提示区（无 accent、不命中）
   const j2 = new Judge();
   r = j2.evaluate(input(60, 2.12, { targets: [t], calibrationMs: 220 }));
-  assert.equal(r.kind, 'none');
+  assert.equal(r.kind, 'early');
+  assert.equal(r.accent, false);
+  assert.equal(j2.hitIds.size, 0);
   // 校准负值：让现场显得更晚；实测 -20ms，校准 -30 → 调整后 +10 → late? +10 ≤ 40 → hit
   const j3 = new Judge();
   r = j3.evaluate(input(60, 1.96, { targets: [t], calibrationMs: -30 }));
@@ -129,4 +150,17 @@ test('暂停/停止不判定；关闭反馈由调用方不调用，判定函数�
   assert.equal(j.evaluate(input(60, 2.0, { targets: [t], playing: false })).kind, 'none');
   // 停止时未消耗目标：播放后仍可命中
   assert.equal(j.evaluate(input(60, 2.0, { targets: [t], playing: true })).kind, 'hit');
+});
+
+test('PRD2 循环消费记录有界：折返只清理更早绝对轮次，保留当前/下一轮提前命中键', () => {
+  const j = new Judge();
+  j.hitIds.add('LH/c/a/0@0');
+  j.hitIds.add('LH/c/a/0@1');
+  j.hitIds.add('LH/c/b/0@2');
+  j.hitIds.add('non-loop-target');
+  j.dropCyclesBefore(1);
+  assert.equal(j.hitIds.has('LH/c/a/0@0'), false);
+  assert.equal(j.hitIds.has('LH/c/a/0@1'), true);
+  assert.equal(j.hitIds.has('LH/c/b/0@2'), true);
+  assert.equal(j.hitIds.has('non-loop-target'), true);
 });

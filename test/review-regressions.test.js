@@ -13,7 +13,7 @@ function T(id, role, pitch, onsetBeat, endBeat, velocity) {
 function tr(beat, wallMs, playing, extra) {
   return Object.assign({ beat, wallMs, playing: playing !== false, bpm: 120 }, extra || {});
 }
-function sched() { return new DemoScheduler(new MidiArbiter()); }
+function sched() { return new DemoScheduler(new MidiArbiter(), { gapMs: 1e9 }); }
 
 test('CR-04：停在 8 后直接从 0 起播，首音触发一次', () => {
   const s = sched();
@@ -98,7 +98,7 @@ test('CR-05：关闭循环时向后定位按定位处理，不启用循环左边
 
 test('CR-05：折返先释放旧轮活动音，再触发新轮；现场按住同音不被截断', () => {
   const arb = new MidiArbiter();
-  const s = new DemoScheduler(arb);
+  const s = new DemoScheduler(arb, { gapMs: 1e9 });
   const targets = [T('first', 'left', 60, 4.0, 5.0)];
   // 先在循环内 4.0 起播放触发首音
   let u = s.update(loopTr(4.0, 1000, true), targets, ['left']);
@@ -109,7 +109,7 @@ test('CR-05：折返先释放旧轮活动音，再触发新轮；现场按住同
   const longTargets = [T('long', 'left', 60, 4.0, 9.0)];
   // 上述 update 已消耗 first；用独立调度器验证长音跨折返释放保护
   const arb2 = new MidiArbiter();
-  const s2 = new DemoScheduler(arb2);
+  const s2 = new DemoScheduler(arb2, { gapMs: 1e9 });
   u = s2.update(loopTr(4.0, 1000, true), longTargets, ['left']);
   assert.deepEqual(u.bytes, [0x90, 60, 80]); // 目标 endBeat 9，截断到循环折返由折返释放
   arb2.liveNoteOn(0, 60, 100, [0x90, 60, 100]);

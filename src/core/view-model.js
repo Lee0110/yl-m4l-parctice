@@ -1,16 +1,33 @@
 'use strict';
 
 /*
- * 练琴窗纯视图模型（M1）：键盘几何、瀑布音块、循环预览、越界提示。
- * 不依赖 Max/mgraphics，输出可直接绘制的坐标与标签；v8ui 只负责画。
+ * 练琴窗纯视图模型（PRD2 M2）。
+ * 不依赖 Max / mgraphics / Date；输入均为普通对象，输出可直接绘制的坐标与标签。
+ * v8ui 只负责读取本模型并绘制、发送命令。
  *
  * 坐标约定（mgraphics 同向）：原点左上，x 向右，y 向下。
- * 瀑布纵轴以四分音符拍为单位：拍位越大越靠上（未来在上方），
- * 音块下沿 = 起音，上沿 = 结束时值；判定线 = 键盘上沿。
+ * 瀑布区（演奏区去掉键盘）：顶部到判定线为未来区，判定线到键盘上沿为经过区。
+ * 判定线位于瀑布自上而下 80% 处；纵向拍位以四分音符拍为单位，拍位越大越靠上。
+ * 音块下沿对应起音、上沿对应结束；音头越过判定线后，线下部分变暗，线上剩余部分继续缩短。
  */
 
 var PRACTICE_LOW_KEY = 36;   // C2
 var PRACTICE_HIGH_KEY = 84;  // C6
+var VM_TOP_BAR_HEIGHT = 48;
+var VM_KEYBOARD_RATIO = 0.14;
+var VM_KEYBOARD_MIN_HEIGHT = 68;
+var VM_KEYBOARD_MAX_HEIGHT = 112;
+var VM_JUDGEMENT_RATIO = 0.8;
+var VM_SYMBOL_CLEAR_MS = 620;
+var VM_SYMBOL_FADE_MS = 320;
+var VM_SYMBOL_TOTAL_MS = 940;
+var VM_RING_MS = 340;
+var VM_FLASH_MS = 160;
+var VM_TRAIL_MS = 520;
+var VM_MAX_EXTRAPOLATE_MS = 400;
+var VM_MATCH_BEAT_TOL = 1e-4; // sustain/trail 与 occurrence 起止拍匹配容差（核心快照拍位保留 5 位小数）
+var VM_ROLE_ORDER = ['left', 'right', 'unsplit'];
+
 var WHITE_PCS = [0, 2, 4, 5, 7, 9, 11];
 var BLACK_PCS = [1, 3, 6, 8, 10];
 var PITCH_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -30,9 +47,28 @@ function roleGlyph(role) {
   return '';
 }
 
+function vmNum(v, fallback) {
+  var n = Number(v);
+  return isFinite(n) ? n : fallback;
+}
+
+function vmClamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function vmTruthy(v) {
+  return v === true || v === 1 || v === '1';
+}
+
+function vmRole(role) {
+  if (role === 'left' || role === 'right' || role === 'unsplit') return role;
+  return 'unsplit';
+}
+
 /*
- * 49 键 C2–C6 键盘几何。
- * 返回 { whiteKeys, blackKeys, keysByPitch, totalWhites, totalBlacks }
+ * 49 键 C2–C6 键盘几何（纯静态，不含按键状态）。
+ * 白键等宽；黑键中心落在相邻白键交界的白键边界上，长度为白键的 62%。
+ * 返回 { whiteKeys, blackKeys, keysByPitch, totalWhites, totalBlacks, unit, ... }
  */
 function buildKeyboardLayout(x, y, width, height) {
   var low = PRACTICE_LOW_KEY;
@@ -52,7 +88,10 @@ function buildKeyboardLayout(x, y, width, height) {
     if (!isBlackKey(pp)) {
       var wk = {
         pitch: pp, name: vmNoteName(pp), black: false,
-        x: x + whiteIndexBefore * unit, y: y, w: unit, h: height, whiteIndex: whiteIndexBefore,
+        x: x + whiteIndexBefore * unit, y: y, w: unit, h: height,
+        whiteIndex: whiteIndexBefore,
+        centerX: x + (whiteIndexBefore + 0.5) * unit,
+        centerY: y + height / 2,
       };
       whiteKeys.push(wk);
       keysByPitch[pp] = wk;
@@ -62,6 +101,8 @@ function buildKeyboardLayout(x, y, width, height) {
         pitch: pp, name: vmNoteName(pp), black: true,
         x: x + whiteIndexBefore * unit - blackW / 2, y: y, w: blackW, h: blackH,
         whiteIndex: whiteIndexBefore,
+        centerX: x + whiteIndexBefore * unit,
+        centerY: y + blackH / 2,
       };
       blackKeys.push(bk);
       keysByPitch[pp] = bk;
@@ -74,209 +115,553 @@ function buildKeyboardLayout(x, y, width, height) {
   };
 }
 
-function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
+var _vmKeyboardCache = { key: '', layout: null };
+
+function vmCachedKeyboard(x, y, width, height) {
+  var key = x + ',' + y + ',' + width + ',' + height;
+  if (_vmKeyboardCache.key !== key || !_vmKeyboardCache.layout) {
+    _vmKeyboardCache.key = key;
+    _vmKeyboardCache.layout = buildKeyboardLayout(x, y, width, height);
+  }
+  return _vmKeyboardCache.layout;
 }
 
-function vmTruthy(v) {
-  return v === true || v === 1 || v === '1';
+function vmClearCaches() {
+  _vmKeyboardCache.key = '';
+  _vmKeyboardCache.layout = null;
 }
 
-/*
- * 生成显示用目标出现（含循环预览的视觉重复副本；副本只用于显示，不产生事件）。
- * loop: { enabled, start, end }
- */
-function buildDisplayOccurrences(targets, currentBeat, previewBeats, loop) {
-  var out = [];
-  var previewEnd = currentBeat + previewBeats;
-  var loopOn = !!(loop && vmTruthy(loop.enabled) && loop.end - loop.start > 1e-9
-    && currentBeat >= loop.start - 1e-9 && currentBeat < loop.end - 1e-9);
-  var i, t;
-  if (!loopOn) {
-    for (i = 0; i < targets.length; i++) {
-      t = targets[i];
-      if (!t) continue;
-      out.push({
-        id: t.id, visualId: t.id, pitch: t.pitch, role: t.role,
-        velocity: t.velocity, onsetBeat: t.onsetBeat, endBeat: t.endBeat,
-        roundIndex: 0, isPreviewCopy: false,
-      });
-    }
-    return { occurrences: out, loopActive: false, loopMarkers: [], loopInfo: null };
+function vmNormalizeOccurrence(raw, index) {
+  if (!raw) return null;
+  var id, visualId, pitch, onsetBeat, endBeat, role, velocity, isPreviewCopy, roundIndex;
+  var baseOnsetBeat = NaN, baseEndBeat = NaN;
+  if (Array.isArray(raw)) {
+    id = raw[0] !== undefined ? String(raw[0]) : 'o' + index;
+    visualId = raw[1] !== undefined ? String(raw[1]) : id;
+    pitch = vmNum(raw[2], NaN);
+    onsetBeat = vmNum(raw[3], NaN);
+    endBeat = vmNum(raw[4], NaN);
+    role = vmRole(raw[5]);
+    velocity = vmNum(raw[6], 80);
+    isPreviewCopy = vmTruthy(raw[7]);
+    roundIndex = vmNum(raw[8], 0);
+    baseOnsetBeat = vmNum(raw[9], NaN);
+    baseEndBeat = vmNum(raw[10], NaN);
+  } else {
+    id = raw.id !== undefined ? String(raw.id) : (raw.visualId !== undefined ? String(raw.visualId) : 'o' + index);
+    visualId = raw.visualId !== undefined ? String(raw.visualId) : id;
+    pitch = vmNum(raw.pitch, NaN);
+    onsetBeat = vmNum(raw.onsetBeat !== undefined ? raw.onsetBeat : raw.onset, NaN);
+    endBeat = vmNum(raw.endBeat !== undefined ? raw.endBeat : raw.end, NaN);
+    role = vmRole(raw.role);
+    velocity = vmNum(raw.velocity, 80);
+    isPreviewCopy = vmTruthy(raw.isPreviewCopy);
+    roundIndex = vmNum(raw.roundIndex, 0);
+    baseOnsetBeat = vmNum(raw.baseOnsetBeat !== undefined ? raw.baseOnsetBeat : raw.baseOnset, NaN);
+    baseEndBeat = vmNum(raw.baseEndBeat !== undefined ? raw.baseEndBeat : raw.baseEnd, NaN);
   }
-
-  var loopStart = loop.start;
-  var loopEnd = loop.end;
-  var len = loopEnd - loopStart;
-  var maxRounds = Math.min(64, Math.ceil(previewBeats / len) + 1);
-  var markers = [];
-  for (var k = 0; k <= maxRounds; k++) {
-    var boundary = loopEnd + k * len;
-    if (boundary >= currentBeat - 1e-9 && boundary <= previewEnd + 1e-9) {
-      markers.push({ beat: boundary, round: k, nextBeat: loopStart + k * len });
-    }
-  }
-  for (i = 0; i < targets.length; i++) {
-    t = targets[i];
-    if (!t) continue;
-    if (t.onsetBeat < loopStart - 1e-9 || t.onsetBeat >= loopEnd - 1e-9) continue;
-    var baseEnd = Math.min(t.endBeat, loopEnd); // 跨右边界在循环边界裁断
-    if (!(baseEnd > t.onsetBeat + 1e-9)) continue;
-    for (var r = 0; r < maxRounds; r++) {
-      var vOnset = t.onsetBeat + r * len;
-      var vEnd = baseEnd + r * len;
-      if (vEnd <= currentBeat + 1e-9) continue; // 已结束的过去轮次不显示
-      if (vOnset >= previewEnd - 1e-9) break;   // 后续轮次更远，跳出
-      out.push({
-        id: t.id,
-        visualId: r === 0 ? t.id : (t.id + '@r' + r),
-        pitch: t.pitch, role: t.role, velocity: t.velocity,
-        onsetBeat: vOnset, endBeat: vEnd,
-        roundIndex: r, isPreviewCopy: r > 0,
-        baseOnsetBeat: t.onsetBeat, baseEndBeat: baseEnd,
-      });
-    }
-  }
+  if (!isFinite(pitch) || !isFinite(onsetBeat) || !isFinite(endBeat)) return null;
+  if (pitch < 0 || pitch > 127) return null;
+  if (!(endBeat > onsetBeat + 1e-9)) return null;
   return {
-    occurrences: out, loopActive: true, loopMarkers: markers,
-    loopInfo: { start: loopStart, end: loopEnd, length: len },
+    id: id, visualId: visualId, pitch: pitch, onsetBeat: onsetBeat, endBeat: endBeat,
+    role: role, velocity: velocity, isPreviewCopy: isPreviewCopy, roundIndex: roundIndex,
+    baseOnsetBeat: baseOnsetBeat, baseEndBeat: baseEndBeat,
   };
 }
 
+function vmNormalizeSustains(list) {
+  var out = [];
+  if (!Array.isArray(list)) return out;
+  for (var i = 0; i < list.length; i++) {
+    var s = list[i];
+    if (!s || typeof s !== 'object') continue;
+    var pitch = vmNum(s.pitch, NaN);
+    var onsetBeat = vmNum(s.onsetBeat, NaN);
+    var endBeat = vmNum(s.endBeat, NaN);
+    if (!isFinite(pitch) || !isFinite(onsetBeat) || !isFinite(endBeat)) continue;
+    if (pitch < 0 || pitch > 127) continue;
+    var targetId = s.targetId !== undefined && s.targetId !== null ? String(s.targetId) : '';
+    var key = s.key !== undefined && s.key !== null ? String(s.key) : (targetId + ':' + onsetBeat + ':' + endBeat + ':' + pitch);
+    out.push({
+      key: key, targetId: targetId, pitch: pitch, role: vmRole(s.role),
+      onsetBeat: onsetBeat, endBeat: endBeat, endedAt: vmNum(s.endedAt, NaN),
+    });
+  }
+  return out;
+}
+
+function vmNormalizeTrails(list) {
+  var out = [];
+  if (!Array.isArray(list)) return out;
+  for (var i = 0; i < list.length; i++) {
+    var tr = list[i];
+    if (!tr || typeof tr !== 'object') continue;
+    var pitch = vmNum(tr.pitch, NaN);
+    var onsetBeat = vmNum(tr.onsetBeat, NaN);
+    var endBeat = vmNum(tr.endBeat, NaN);
+    var endedAt = vmNum(tr.endedAt, NaN);
+    if (!isFinite(pitch) || !isFinite(onsetBeat) || !isFinite(endBeat) || !isFinite(endedAt)) continue;
+    var targetId = tr.targetId !== undefined && tr.targetId !== null ? String(tr.targetId) : '';
+    var key = tr.key !== undefined && tr.key !== null ? String(tr.key) : (targetId + ':' + onsetBeat + ':' + endBeat + ':' + pitch);
+    out.push({
+      key: key, targetId: targetId, pitch: pitch, role: vmRole(tr.role),
+      onsetBeat: onsetBeat, endBeat: endBeat, endedAt: endedAt,
+    });
+  }
+  return out;
+}
+
+function vmSameTarget(rec, block) {
+  if (!rec || !block) return false;
+  if (rec.pitch !== block.pitch) return false;
+  // 只放宽起止拍匹配：occurrence 来自 ylwin（round 5 位），sustain/trail 可能带未取整的三连音拍位。
+  if (Math.abs(rec.onsetBeat - block.onsetBeat) > VM_MATCH_BEAT_TOL) return false;
+  if (Math.abs(rec.endBeat - block.endBeat) > VM_MATCH_BEAT_TOL) return false;
+  if (rec.targetId && rec.targetId !== block.id && rec.targetId !== block.visualId) return false;
+  return true;
+}
+
 /*
- * 构建练琴窗练习区（瀑布 + 键盘）视图。
+ * 构建演奏区视图（瀑布 + 经过区 + 键盘 + 网格 + 循环标记 + 持续重合/余光 + 越界提示）。
  *
  * input: {
- *   x, y, width, height,          // 练习区外框（不含窗口自绘标题/状态栏）
- *   currentBeat, previewBeats,    // 当前拍位、预览拍数（4/8/16）
- *   targets,                      // 当前手部模式可见的目标出现列表
- *   loop: {enabled,start,end},    // Live Arrangement loop 状态
- *   livePitches: [60,64]          // 现场仍按住的音高（实按层；不含示范）
+ *   x, y, width, height,          // 演奏区外框（顶栏以下）
+ *   currentBeat, previewBeats,    // 视觉拍位（可插值）、预览拍数
+ *   beatsPerBar,                  // 可选，默认 4；仅用于小节线/小节号
+ *   occurrences,                  // ylwin 的可见目标（对象或数组形式）
+ *   loopActive, loopMarkers,      // ylwin 的循环信息
+ *   livePitches,                  // 现场实按键（真实按下，不含示范）
+ *   sustains,                     // 当前持续重合 [{key,targetId,pitch,role,onsetBeat,endBeat}]
+ *   trails,                       // 余光 [{key,targetId,pitch,role,onsetBeat,endBeat,endedAt}]
+ *   nowMs,                        // 评估余光年龄用
+ *   displayMode,                  // 'hands' | 'notes'
+ *   feedbackOn                    // 可选；false 时忽略 sustains/trails
  * }
- *
- * 返回视图状态，供 v8ui paint() 直接绘制。
  */
 function buildPracticeView(input) {
-  var x = Number(input.x) || 0;
-  var y = Number(input.y) || 0;
-  var width = Math.max(1, Number(input.width) || 1);
-  var height = Math.max(1, Number(input.height) || 1);
-  var currentBeat = Number(input.currentBeat);
-  if (!isFinite(currentBeat)) currentBeat = 0;
-  var previewBeats = Number(input.previewBeats);
+  input = input || {};
+  var x = vmNum(input.x, 0);
+  var y = vmNum(input.y, 0);
+  var width = Math.max(1, vmNum(input.width, 1));
+  var height = Math.max(1, vmNum(input.height, 1));
+  var currentBeat = vmNum(input.currentBeat, 0);
+  var previewBeats = vmNum(input.previewBeats, 8);
   if (!(previewBeats > 0)) previewBeats = 8;
-  var targets = input.targets || [];
-  var liveSet = {};
-  var liveList = input.livePitches || [];
-  for (var li = 0; li < liveList.length; li++) liveSet[liveList[li]] = true;
+  var beatsPerBar = Math.round(vmNum(input.beatsPerBar, 4));
+  if (!(beatsPerBar >= 1 && beatsPerBar <= 32)) beatsPerBar = 4;
+  var displayMode = input.displayMode === 'notes' ? 'notes' : 'hands';
+  var feedbackOn = input.feedbackOn !== false;
+  var nowMs = vmNum(input.nowMs, 0);
 
-  var keyboardHeight = Math.round(clamp(height * 0.24, 96, 196));
+  var keyboardHeight = Math.round(vmClamp(height * VM_KEYBOARD_RATIO, VM_KEYBOARD_MIN_HEIGHT, VM_KEYBOARD_MAX_HEIGHT));
+  if (keyboardHeight > height) keyboardHeight = Math.max(1, Math.floor(height));
   var keyboardY = y + height - keyboardHeight;
   var waterfallTop = y;
-  var judgementY = keyboardY;
-  var waterfallHeight = Math.max(1, judgementY - waterfallTop);
-  var ppb = waterfallHeight / previewBeats; // 每拍像素
+  var waterfallHeight = Math.max(1, keyboardY - waterfallTop);
+  var judgementY = waterfallTop + waterfallHeight * VM_JUDGEMENT_RATIO;
+  var passedHeight = keyboardY - judgementY;
+  var ppb = (judgementY - waterfallTop) / previewBeats; // 每拍像素（判定线上方高度 / 预览拍数）
+  if (!(ppb > 0)) ppb = 1;
+  var passedBeats = passedHeight / ppb;
 
-  var keyboard = buildKeyboardLayout(x, keyboardY, width, keyboardHeight);
-  // 按键状态附加：live 实按层、以及可见目标出现过的角色（描边用）
-  var keyTargetRoles = {};
-  for (var kp in keyboard.keysByPitch) {
-    if (!Object.prototype.hasOwnProperty.call(keyboard.keysByPitch, kp)) continue;
-    var key = keyboard.keysByPitch[kp];
-    var pitchNum = key.pitch;
-    key.live = !!liveSet[pitchNum];
-    key.targetRoles = [];
-    keyTargetRoles[pitchNum] = [];
+  var keyboard = vmCachedKeyboard(x, keyboardY, width, keyboardHeight);
+
+  var liveSet = {};
+  var livePitches = [];
+  var rawLive = Array.isArray(input.livePitches) ? input.livePitches : [];
+  for (var li = 0; li < rawLive.length; li++) {
+    var lp = vmNum(rawLive[li], NaN);
+    if (!isFinite(lp)) continue;
+    lp = Math.round(lp);
+    if (lp < 0 || lp > 127) continue;
+    if (!liveSet[lp]) { liveSet[lp] = true; livePitches.push(lp); }
   }
 
-  var disp = buildDisplayOccurrences(targets, currentBeat, previewBeats, input.loop || null);
-  var occurrences = disp.occurrences;
+  // ---- 目标键框：当前与预览内要用到的键（过去音不留框），左右角色有序 ----
+  var rawOcc = Array.isArray(input.occurrences) ? input.occurrences : [];
+  var occurrences = [];
+  for (var oi = 0; oi < rawOcc.length; oi++) {
+    var no = vmNormalizeOccurrence(rawOcc[oi], oi);
+    if (no) occurrences.push(no);
+  }
+  var targetRoles = {};
+  var roleFlags = {};
+  // 同音连奏：若一个出现结束于另一个同音出现的起音，渲染时在边界各收 1px 留可见间隙。
+  var onsetsByPitch = {};
+  var endsByPitch = {};
+  for (var ti = 0; ti < occurrences.length; ti++) {
+    var to = occurrences[ti];
+    if (!onsetsByPitch[to.pitch]) { onsetsByPitch[to.pitch] = []; endsByPitch[to.pitch] = []; }
+    onsetsByPitch[to.pitch].push(to.onsetBeat);
+    endsByPitch[to.pitch].push(to.endBeat);
+    if (!(to.endBeat > currentBeat + 1e-9)) continue;                       // 已结束的过去音不留框
+    if (!(to.onsetBeat < currentBeat + previewBeats - 1e-9)) continue;      // 预览窗口之外
+    if (!keyboard.keysByPitch[to.pitch]) continue;
+    var rf = roleFlags[to.pitch];
+    if (!rf) { rf = {}; roleFlags[to.pitch] = rf; }
+    rf[to.role] = true;
+  }
+  for (var pitchKey in roleFlags) {
+    if (!Object.prototype.hasOwnProperty.call(roleFlags, pitchKey)) continue;
+    var arr = [];
+    for (var ri = 0; ri < VM_ROLE_ORDER.length; ri++) {
+      if (roleFlags[pitchKey][VM_ROLE_ORDER[ri]]) arr.push(VM_ROLE_ORDER[ri]);
+    }
+    if (arr.length) targetRoles[pitchKey] = arr;
+  }
+
+  // ---- 音块与经过区 ----
   var blocks = [];
-  var outOfRange = {};
-  for (var i = 0; i < occurrences.length; i++) {
-    var occ = occurrences[i];
-    var keyRect = keyboard.keysByPitch[occ.pitch];
-    // 拍位视窗裁剪：已结束或还没进入预览窗口的目标不显示
-    if (occ.endBeat <= currentBeat + 1e-9) continue;
-    if (occ.onsetBeat >= currentBeat + previewBeats - 1e-9) continue;
-    if (!keyRect) {
-      // 超出 C2–C6：仅记录方向和音名提示（同样受可见拍位窗口约束）
-      var direction = occ.pitch < PRACTICE_LOW_KEY ? 'below' : 'above';
-      var hintKey = direction + ':' + occ.pitch;
-      if (!outOfRange[hintKey]) {
-        outOfRange[hintKey] = {
-          pitch: occ.pitch, name: vmNoteName(occ.pitch), direction: direction,
-          role: occ.role, onsetBeat: occ.onsetBeat, isPreviewCopy: occ.isPreviewCopy,
-        };
-      }
+  var hintBelow = {};
+  var hintAbove = {};
+  for (var bi = 0; bi < occurrences.length; bi++) {
+    var occ = occurrences[bi];
+    var yEnd = judgementY - (occ.endBeat - currentBeat) * ppb;      // 上沿（结束）
+    var yOnset = judgementY - (occ.onsetBeat - currentBeat) * ppb;  // 下沿（起音）
+    // 同音连奏相邻边界（前一个 end == 后一个 onset）各收 1px，形成可见间隙。
+    var samePitchOnsets = onsetsByPitch[occ.pitch] || [];
+    var samePitchEnds = endsByPitch[occ.pitch] || [];
+    var gapTop = 0, gapBottom = 0;
+    for (var gi2 = 0; gi2 < samePitchOnsets.length; gi2++) {
+      if (Math.abs(samePitchOnsets[gi2] - occ.endBeat) <= 1e-6) { gapTop = 1; break; }
+    }
+    for (var gj2 = 0; gj2 < samePitchEnds.length; gj2++) {
+      if (Math.abs(samePitchEnds[gj2] - occ.onsetBeat) <= 1e-6) { gapBottom = 1; break; }
+    }
+    if (gapTop || gapBottom) {
+      var adjEnd = yEnd + gapTop;
+      var adjOnset = yOnset - gapBottom;
+      if (adjOnset - adjEnd > 1) { yEnd = adjEnd; yOnset = adjOnset; }
+    }
+    var key = keyboard.keysByPitch[occ.pitch];
+    var visibleTop = Math.max(yEnd, waterfallTop);
+    var visibleBottom = Math.min(yOnset, keyboardY);
+    if (!key) {
+      // 越界音：只在可见时间窗内给出两端的最近音名和额外数量
+      if (yEnd >= keyboardY || yOnset <= waterfallTop) continue;
+      var bucket = occ.pitch < PRACTICE_LOW_KEY ? hintBelow : hintAbove;
+      bucket[occ.pitch] = true;
       continue;
     }
-    // 屏幕 y：起音下沿 = judgementY - (onset - currentBeat)*ppb；
-    // 结束时值上沿 = judgementY - (end - currentBeat)*ppb（结束越晚越靠上）。
-    var yBottom = judgementY - (occ.onsetBeat - currentBeat) * ppb;
-    var yTop = judgementY - (occ.endBeat - currentBeat) * ppb;
-    var drawTop = Math.max(yTop, waterfallTop);
-    var drawBottom = Math.min(yBottom, judgementY);
-    if (drawBottom - drawTop <= 0.25) continue; // 被视窗上/下沿裁没
-    var inset = keyRect.black ? 1 : 1.5;
+    if (visibleBottom - visibleTop <= 0.25) continue;
+
+    var futureTop = Math.max(yEnd, waterfallTop);
+    var futureBottom = Math.min(yOnset, judgementY);
+    var futureH = futureBottom - futureTop;
+    if (!(futureH > 0.25)) futureH = 0;
+    var passedTop = Math.max(yEnd, judgementY);
+    var passedBottom = Math.min(yOnset, keyboardY);
+    var passedH = passedBottom - passedTop;
+    if (!(passedH > 0.25)) passedH = 0;
+
+    var wKey = key.black ? key.w * 0.9 : keyboard.unit * 0.9;
+    if (!(wKey > 1)) wKey = 1;
+    var centerX = key.centerX;
+    var blockX = centerX - wKey / 2;
+    var glyph = roleGlyph(occ.role);
+    var sideTick = occ.role === 'left' ? 'left' : (occ.role === 'right' ? 'right' : '');
+    var label = '';
+    var labelVisible = false;
+    var labelY = 0;
+    if (!(futureH === 0)) {
+      label = displayMode === 'notes' ? vmNoteName(occ.pitch) : glyph;
+      if (label !== '' && futureH >= 11 && wKey >= label.length * 5.6 + 3) {
+        labelVisible = true;
+        labelY = Math.min(futureBottom - 2.5, futureTop + 11.5);
+      }
+    }
     blocks.push({
       id: occ.id, visualId: occ.visualId, pitch: occ.pitch, role: occ.role,
-      velocity: occ.velocity,
-      onsetBeat: occ.onsetBeat, endBeat: occ.endBeat,
+      velocity: occ.velocity, onsetBeat: occ.onsetBeat, endBeat: occ.endBeat,
       isPreviewCopy: occ.isPreviewCopy, roundIndex: occ.roundIndex,
-      x: keyRect.x + inset, y: drawTop, w: Math.max(1, keyRect.w - inset * 2), h: drawBottom - drawTop,
-      clippedTop: yTop < waterfallTop - 0.01,
-      clippedBottom: yBottom > judgementY + 0.01,
-      glyph: roleGlyph(occ.role),
-      keyBlack: keyRect.black,
+      x: blockX, y: visibleTop, w: wKey, h: visibleBottom - visibleTop,
+      futureY: futureH > 0 ? futureTop : judgementY, futureH: futureH,
+      passedY: passedH > 0 ? passedTop : keyboardY, passedH: passedH,
+      futureTop: futureTop, futureBottom: futureBottom,
+      clippedTop: yEnd < waterfallTop - 0.01,
+      clippedBottom: yOnset > keyboardY + 0.01,
+      passedOnly: futureH === 0,
+      reachedLine: occ.onsetBeat <= currentBeat + 1e-9,
+      compact: visibleBottom - visibleTop < 5,
+      glyph: glyph, sideTick: sideTick, label: label, labelVisible: labelVisible, labelY: labelY,
+      labelX: centerX,
+      keyBlack: key.black, centerX: centerX, keyCenterX: key.centerX,
+      sustain: false, sustainKey: '', trailAlpha: 0, trailKey: '',
     });
-    if (keyRect.targetRoles.indexOf(occ.role) < 0) keyRect.targetRoles.push(occ.role);
   }
 
+  // ---- 持续重合（当前按住且目标正在过线）与余光（只跟随该次目标，不串同音） ----
+  var sustainBeams = [];
+  var trailBeams = [];
+  if (feedbackOn) {
+    var sustains = vmNormalizeSustains(input.sustains);
+    for (var si = 0; si < sustains.length; si++) {
+      var sus = sustains[si];
+      var skey = keyboard.keysByPitch[sus.pitch];
+      if (!skey) continue;
+      sustainBeams.push({
+        key: sus.key, targetId: sus.targetId, pitch: sus.pitch, role: sus.role,
+        x: skey.centerX, top: judgementY, bottom: keyboardY,
+        width: Math.max(2, Math.min(4, keyboard.unit * 0.12)),
+      });
+      for (var sb = 0; sb < blocks.length; sb++) {
+        if (vmSameTarget(sus, blocks[sb])) {
+          blocks[sb].sustain = true;
+          blocks[sb].sustainKey = sus.key;
+        }
+      }
+    }
+    var rawTrails = vmNormalizeTrails(input.trails);
+    for (var tj = 0; tj < rawTrails.length; tj++) {
+      var trl = rawTrails[tj];
+      var age = nowMs - trl.endedAt;
+      if (!isFinite(age) || age < 0) age = 0;
+      if (age >= VM_TRAIL_MS) continue;
+      var alpha = 1 - age / VM_TRAIL_MS;
+      if (!(alpha > 0)) continue;
+      var tkey = keyboard.keysByPitch[trl.pitch];
+      if (!tkey) continue;
+      trailBeams.push({
+        key: trl.key, targetId: trl.targetId, pitch: trl.pitch, role: trl.role,
+        x: tkey.centerX, top: judgementY, bottom: keyboardY,
+        width: Math.max(2, Math.min(4, keyboard.unit * 0.12)),
+        age: age, alpha: alpha,
+      });
+      for (var tb = 0; tb < blocks.length; tb++) {
+        var blk = blocks[tb];
+        if (blk.sustain) continue;
+        if (!vmSameTarget(trl, blk)) continue;
+        if (alpha > blk.trailAlpha) {
+          blk.trailAlpha = alpha;
+          blk.trailKey = trl.key;
+        }
+      }
+    }
+  }
+
+  // ---- 网格：可信拍线（整数拍）；小节线每 beatsPerBar 拍 ----
+  var beats = [];
+  var barLabels = [];
+  var firstBeat = Math.ceil((currentBeat - passedBeats) - 1e-9);
+  var lastBeat = Math.floor((currentBeat + previewBeats) + 1e-9);
+  if (lastBeat - firstBeat > 256) lastBeat = firstBeat + 256;
+  for (var b = firstBeat; b <= lastBeat; b++) {
+    var by = judgementY - (b - currentBeat) * ppb;
+    if (by < waterfallTop - 0.01 || by > keyboardY + 0.01) continue;
+    var isBar = (((b % beatsPerBar) + beatsPerBar) % beatsPerBar) === 0;
+    beats.push({ beat: b, y: by, isBar: isBar });
+    if (isBar) barLabels.push({ beat: b, y: by, bar: Math.floor(b / beatsPerBar) + 1, text: String(Math.floor(b / beatsPerBar) + 1) });
+  }
+  var verticals = [];
+  for (var vi = 0; vi < keyboard.whiteKeys.length; vi++) {
+    var vk = keyboard.whiteKeys[vi];
+    verticals.push({ x: vk.x, pitch: vk.pitch, octave: vk.pitch % 12 === 0 });
+  }
+
+  // ---- 循环折返：紫色虚线；后续轮次降低明度；只给最近的折返点铺一次字 ----
   var loopMarkers = [];
-  for (var m = 0; m < disp.loopMarkers.length; m++) {
-    var lm = disp.loopMarkers[m];
-    var my = judgementY - (lm.beat - currentBeat) * ppb;
-    if (my < waterfallTop - 0.5 || my > judgementY + 0.5) continue;
-    loopMarkers.push({ beat: lm.beat, nextBeat: lm.nextBeat, round: lm.round, y: clamp(my, waterfallTop, judgementY) });
+  var rawMarkers = Array.isArray(input.loopMarkers) ? input.loopMarkers : [];
+  for (var mi = 0; mi < rawMarkers.length; mi++) {
+    var rm = rawMarkers[mi];
+    if (!rm || typeof rm !== 'object') continue;
+    var mb = vmNum(rm.beat, NaN);
+    if (!isFinite(mb)) continue;
+    var my = judgementY - (mb - currentBeat) * ppb;
+    if (my < waterfallTop - 0.5 || my > keyboardY + 0.5) continue;
+    var round = vmNum(rm.round, 0);
+    loopMarkers.push({
+      beat: mb, nextBeat: vmNum(rm.nextBeat, mb), round: round,
+      y: vmClamp(my, waterfallTop, keyboardY),
+      dim: round > 0, showLabel: false,
+    });
   }
-
-  var hintList = Object.keys(outOfRange).map(function (k) { return outOfRange[k]; });
-  hintList.sort(function (a, b) {
-    if (a.direction !== b.direction) return a.direction < b.direction ? -1 : 1;
-    return a.pitch - b.pitch;
+  loopMarkers.sort(function (a, b2) {
+    if (a.beat !== b2.beat) return a.beat - b2.beat;
+    return a.round - b2.round;
   });
-  var belowHints = hintList.filter(function (h) { return h.direction === 'below'; });
-  var aboveHints = hintList.filter(function (h) { return h.direction === 'above'; });
+  if (loopMarkers.length > 0 && loopMarkers.length <= 4) loopMarkers[0].showLabel = true;
+
+  // ---- 越界提示：每端只给最近的越界音名与额外数量 ----
+  function buildHint(bucket, direction) {
+    var keys = [];
+    for (var hk in bucket) {
+      if (Object.prototype.hasOwnProperty.call(bucket, hk)) keys.push(Number(hk));
+    }
+    if (!keys.length) return null;
+    keys.sort(function (a, b3) { return a - b3; });
+    var nearest = direction === 'below' ? keys[keys.length - 1] : keys[0];
+    return {
+      direction: direction, pitch: nearest, name: vmNoteName(nearest),
+      extra: keys.length - 1,
+    };
+  }
+  var belowHint = buildHint(hintBelow, 'below');
+  var aboveHint = buildHint(hintAbove, 'above');
+  var outOfRangeBelow = belowHint ? [belowHint] : [];
+  var outOfRangeAbove = aboveHint ? [aboveHint] : [];
+  var outOfRangeHints = outOfRangeBelow.concat(outOfRangeAbove);
 
   return {
     bounds: { x: x, y: y, width: width, height: height },
-    waterfall: { top: waterfallTop, bottom: judgementY, height: waterfallHeight, pixelsPerBeat: ppb },
+    waterfall: {
+      top: waterfallTop, judgementY: judgementY, keyboardY: keyboardY,
+      height: waterfallHeight, futureHeight: judgementY - waterfallTop,
+      passedHeight: passedHeight, passedTop: judgementY, passedBottom: keyboardY,
+      pixelsPerBeat: ppb, passedBeats: passedBeats,
+    },
     keyboard: keyboard,
     keyboardY: keyboardY,
     keyboardHeight: keyboardHeight,
     judgementY: judgementY,
     currentBeat: currentBeat,
     previewBeats: previewBeats,
+    beatsPerBar: beatsPerBar,
+    displayMode: displayMode,
+    liveSet: liveSet,
+    livePitches: livePitches,
+    targetRoles: targetRoles,
     blocks: blocks,
-    loopActive: disp.loopActive,
-    loopInfo: disp.loopInfo,
+    sustainBeams: sustainBeams,
+    trailBeams: trailBeams,
+    beats: beats,
+    barLabels: barLabels,
+    verticals: verticals,
+    loopActive: !!input.loopActive,
     loopMarkers: loopMarkers,
-    outOfRangeHints: hintList,
-    outOfRangeBelow: belowHints,
-    outOfRangeAbove: aboveHints,
+    outOfRangeHints: outOfRangeHints,
+    outOfRangeBelow: outOfRangeBelow,
+    outOfRangeAbove: outOfRangeAbove,
   };
+}
+
+/*
+ * 视觉拍位插值：仅播放中、样本时间有效且未过期时按宿主 BPM 插值；循环内回绕。
+ * 不参与任何 MIDI/判定；超过 VM_MAX_EXTRAPOLATE_MS 未更新时回落到样本拍位，不快进。
+ * 返回 { beat, interpolated, wrapped, stale, ageMs }
+ */
+function vmDisplayBeat(snap, nowMs) {
+  var out = { beat: 0, interpolated: false, wrapped: false, stale: false, ageMs: 0 };
+  if (!snap) return out;
+  var baseBeat = vmNum(snap.beat, 0);
+  out.beat = baseBeat;
+  if (!vmTruthy(snap.playing)) return out;
+  var t = vmNum(snap.t, NaN);
+  var bpm = vmNum(snap.bpm, NaN);
+  var now = vmNum(nowMs, NaN);
+  if (!isFinite(t) || !isFinite(now) || !(bpm > 0)) { out.stale = true; return out; }
+  var age = now - t;
+  if (age < 0) { out.stale = true; return out; }
+  out.ageMs = age;
+  if (age > VM_MAX_EXTRAPOLATE_MS) { out.stale = true; return out; }
+  var beat = baseBeat + age * bpm / 60000;
+  out.interpolated = true;
+  var ls = vmNum(snap.loopStart, 0);
+  var le = vmNum(snap.loopEnd, 0);
+  if (vmTruthy(snap.loop) && le - ls > 1e-9 && baseBeat >= ls - 1e-9 && baseBeat < le + 1e-9) {
+    var len = le - ls;
+    if (beat >= le - 1e-9) {
+      beat = ls + ((beat - ls) % len);
+      out.wrapped = true;
+    }
+  }
+  out.beat = beat;
+  return out;
+}
+
+/*
+ * 逐键起音反馈的纯计时视图。同键只保留最新事件（按 t，其次 seq）；symbols 最多 49 个。
+ * 符号：620ms 清晰 + 320ms 淡出，共 940ms；命中另有约 340ms 扩散环与短促亮芯。
+ * 返回 { symbols: [...], trails: [...] }
+ */
+function vmComputeFeedback(onsets, trails, nowMs) {
+  var now = vmNum(nowMs, 0);
+  var byPitch = {};
+  var list = Array.isArray(onsets) ? onsets : [];
+  for (var i = 0; i < list.length; i++) {
+    var ev = list[i];
+    if (!ev || typeof ev !== 'object') continue;
+    var pitch = vmNum(ev.pitch, NaN);
+    var t = vmNum(ev.t, NaN);
+    if (!isFinite(pitch) || !isFinite(t)) continue;
+    if (ev.kind !== 'hit' && ev.kind !== 'early' && ev.kind !== 'late') continue;
+    var seq = vmNum(ev.seq, -1);
+    var cur = byPitch[pitch];
+    if (!cur || t > cur.t || (t === cur.t && seq >= cur.seq)) {
+      byPitch[pitch] = {
+        pitch: pitch, kind: ev.kind, accent: vmTruthy(ev.accent),
+        seq: seq, t: t, targetKey: ev.targetKey !== undefined ? String(ev.targetKey) : '',
+      };
+    }
+  }
+  var symbols = [];
+  for (var pk in byPitch) {
+    if (!Object.prototype.hasOwnProperty.call(byPitch, pk)) continue;
+    var e = byPitch[pk];
+    var age = now - e.t;
+    if (age < 0) age = 0;
+    if (age >= VM_SYMBOL_TOTAL_MS) continue;
+    var opacity = age <= VM_SYMBOL_CLEAR_MS ? 1 : 1 - (age - VM_SYMBOL_CLEAR_MS) / VM_SYMBOL_FADE_MS;
+    if (!(opacity > 0)) continue;
+    var ring = null;
+    if (e.kind === 'hit' && age < VM_RING_MS) {
+      var progress = age / VM_RING_MS;
+      ring = { progress: progress, radius: 5 + 13 * progress, alpha: 1 - progress };
+    }
+    var flash = 0;
+    if (age < VM_FLASH_MS && (e.kind === 'hit' || e.accent)) flash = 1 - age / VM_FLASH_MS;
+    symbols.push({
+      pitch: e.pitch, kind: e.kind, accent: e.accent, seq: e.seq, t: e.t,
+      targetKey: e.targetKey, age: age, opacity: opacity,
+      phase: age <= VM_SYMBOL_CLEAR_MS ? 'clear' : 'fade',
+      ring: ring, flash: flash,
+    });
+  }
+  symbols.sort(function (a, b) { return a.pitch - b.pitch; });
+
+  var trailOut = [];
+  var rawTrails = vmNormalizeTrails(trails);
+  for (var j = 0; j < rawTrails.length; j++) {
+    var tr = rawTrails[j];
+    var tAge = now - tr.endedAt;
+    if (tAge < 0) tAge = 0;
+    if (tAge >= VM_TRAIL_MS) continue;
+    var alpha = 1 - tAge / VM_TRAIL_MS;
+    if (!(alpha > 0)) continue;
+    trailOut.push({
+      key: tr.key, targetId: tr.targetId, pitch: tr.pitch, role: tr.role,
+      onsetBeat: tr.onsetBeat, endBeat: tr.endBeat, endedAt: tr.endedAt,
+      age: tAge, alpha: alpha,
+    });
+  }
+  trailOut.sort(function (a, b) {
+    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+    return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0);
+  });
+  return { symbols: symbols, trails: trailOut };
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     PRACTICE_LOW_KEY: PRACTICE_LOW_KEY,
     PRACTICE_HIGH_KEY: PRACTICE_HIGH_KEY,
+    VM_TOP_BAR_HEIGHT: VM_TOP_BAR_HEIGHT,
+    VM_KEYBOARD_MIN_HEIGHT: VM_KEYBOARD_MIN_HEIGHT,
+    VM_KEYBOARD_MAX_HEIGHT: VM_KEYBOARD_MAX_HEIGHT,
+    VM_JUDGEMENT_RATIO: VM_JUDGEMENT_RATIO,
+    VM_SYMBOL_CLEAR_MS: VM_SYMBOL_CLEAR_MS,
+    VM_SYMBOL_FADE_MS: VM_SYMBOL_FADE_MS,
+    VM_SYMBOL_TOTAL_MS: VM_SYMBOL_TOTAL_MS,
+    VM_RING_MS: VM_RING_MS,
+    VM_TRAIL_MS: VM_TRAIL_MS,
+    VM_MAX_EXTRAPOLATE_MS: VM_MAX_EXTRAPOLATE_MS,
     noteName: vmNoteName,
     isBlackKey: isBlackKey,
     roleGlyph: roleGlyph,
     buildKeyboardLayout: buildKeyboardLayout,
-    buildDisplayOccurrences: buildDisplayOccurrences,
     buildPracticeView: buildPracticeView,
+    vmDisplayBeat: vmDisplayBeat,
+    vmComputeFeedback: vmComputeFeedback,
+    clearCaches: vmClearCaches,
   };
 }

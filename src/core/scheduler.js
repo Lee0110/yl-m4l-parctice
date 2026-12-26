@@ -14,6 +14,7 @@
  */
 
 var SCHED_EPS = 1e-9;
+var SCHED_GAP_MS = 100;
 
 function schedNum(v, fallback) {
   var n = Number(v);
@@ -41,6 +42,7 @@ function DemoScheduler(arbiter, options) {
   this.prevWallMs = null;
   this.wasPlaying = false;
   this.hasSample = false;
+  this.gapMs = Number(options.gapMs) > 0 ? Number(options.gapMs) : SCHED_GAP_MS;
 
   // 目标缓存（按 targets 数组引用失效）
   this._targetsRef = null;
@@ -61,16 +63,22 @@ DemoScheduler.prototype._prepareTargets = function (targets) {
   if (this._targetsRef === targets) return;
   this._targetsRef = targets;
   this._targetIndex = null;
-  var arr = targets.slice();
-  arr.sort(function (a, b) {
-    if (!a || !b) return 0;
-    if (a.onsetBeat !== b.onsetBeat) return a.onsetBeat - b.onsetBeat;
-    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
-    var ai = String(a.id), bi = String(b.id);
-    return ai < bi ? -1 : (ai > bi ? 1 : 0);
-  });
-  this._sorted = arr;
+  // buildArrangementTargets 已经按 onset→pitch→id 排序；每次发布先 O(n) 验证，
+  // 已有序则直接共享该数组，不再复制和重排全曲。旧手工构造/未排序输入才回退排序。
+  var sorted = true;
+  for (var i = 1; i < targets.length; i++) {
+    if (schedCompareTargets(targets[i - 1], targets[i]) > 0) { sorted = false; break; }
+  }
+  this._sorted = sorted ? targets : targets.slice().sort(schedCompareTargets);
 };
+
+function schedCompareTargets(a, b) {
+  if (!a || !b) return 0;
+  if (a.onsetBeat !== b.onsetBeat) return a.onsetBeat - b.onsetBeat;
+  if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+  var ai = String(a.id), bi = String(b.id);
+  return ai < bi ? -1 : (ai > bi ? 1 : 0);
+}
 
 DemoScheduler.prototype._getTargetIndex = function () {
   if (this._targetIndex) return this._targetIndex;
@@ -231,17 +239,30 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
     expectedAdvance = Math.max(0, wallMs - (this.prevWallMs === null ? wallMs : this.prevWallMs)) * bpm / 60000;
     discontinuity = true;
     jumpKind = 'resume';
-    if (this.prevBeat !== null && Math.abs(beat - this.prevBeat) <= expectedAdvance + 0.02) {
+    var resumeWallDelta = this.prevWallMs === null ? 0 : Math.max(0, wallMs - this.prevWallMs);
+    // 拍位轮询自身可延迟约一个保护窗口的一半（核心停播 20ms 查 is_playing）。
+    // 只有从上一停播位置继续向前不超过这段检测余量时才按“原位恢复”处理。
+    var resumeSlackBeats = Math.min(0.25, Math.max(0.02, (this.gapMs * bpm / 60000) * 0.5));
+    if (this.prevBeat !== null && resumeWallDelta <= this.gapMs
+        && beat >= this.prevBeat - 1e-9
+        && beat - this.prevBeat <= expectedAdvance + resumeSlackBeats) {
       // 位置基本未变：原位恢复，含恰好等于暂停位置的起音
       lowerBound = this.prevBeat;
+      upperBound = beat;
     } else {
-      // 停止期间被定位/换位置，或失联后重同步：以实际起播位置为准，不追补旧的过去起音
-      lowerBound = beat - expectedAdvance - 1e-6;
-      if (this.prevBeat === null) lowerBound = beat;
+      // 停止期间被定位/换位置：只回溯本次起播采样已经走过的极小墙钟窗口
+      // （最多 gapMs），让“停在 8 后从 0 起播、第一帧在 0.002”仍触发首音；
+      // 不会追补跨越中途的长音。恢复前已有长间隔或失联重同步则只认当前拍位。
+      lowerBound = (this.prevBeat !== null && resumeWallDelta <= this.gapMs)
+        ? beat - expectedAdvance - resumeSlackBeats - 1e-6
+        : beat;
+      upperBound = beat;
+      this.relocated = true;
     }
     if (this.active.size > 0) this._releaseAll(out, events, 'resume');
   } else {
     expectedAdvance = Math.max(0, wallMs - this.prevWallMs) * bpm / 60000;
+    var playWallDelta = Math.max(0, wallMs - this.prevWallMs);
     var delta = beat - this.prevBeat;
     var wrapTolerance = Math.max(expectedAdvance * 1.5 + 0.06, 0.06);
     var isWrap = delta < -1e-9 && loop !== null
@@ -249,7 +270,17 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
       && this.prevBeat >= loop.end - wrapTolerance
       && beat >= loop.start - 1e-6 && beat <= loop.start + wrapTolerance;
 
-    if (isWrap) {
+    if (playWallDelta > this.gapMs) {
+      // PRD2 §7.3：相邻播放调度样本超阈值，视为失去连续性。先丢弃积压和旧自动音，
+      // 只允许恰好在当前位置的新起音；不能把长间隔当正常前进，也不能按跨越距离补发。
+      discontinuity = true;
+      jumpKind = 'gap';
+      lowerBound = beat;
+      upperBound = beat;
+      this.stats.gaps = (this.stats.gaps || 0) + 1;
+      this.stats.skippedGap = (this.stats.skippedGap || 0) + 1;
+      this._releaseAll(out, events, 'gap');
+    } else if (isWrap) {
       // 真实 Arrangement loop 折返：释放上一轮全部示范音，再从循环左边界处理到当前拍位
       discontinuity = true;
       jumpKind = 'wrap';
@@ -263,6 +294,7 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
       jumpKind = 'locate';
       this.stats.locates++;
       lowerBound = beat;
+      upperBound = beat;
       this._releaseAll(out, events, 'locate');
     } else if (delta > expectedAdvance * 1.5 + 0.05) {
       // 播放中向前定位/跳转：释放全部活动音，不追补已越过的起音
@@ -270,6 +302,7 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
       jumpKind = 'locate';
       this.stats.locates++;
       lowerBound = beat;
+      upperBound = beat;
       this._releaseAll(out, events, 'locate');
     }
   }
@@ -346,11 +379,14 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
   this.prevWallMs = wallMs;
   this.wasPlaying = true;
   this.hasSample = true;
+  var relocated = !!this.relocated;
+  this.relocated = false;
   return {
     bytes: out,
     events: events,
     discontinuity: discontinuity,
     jumpKind: discontinuity ? jumpKind : null,
+    relocated: relocated,
   };
 };
 

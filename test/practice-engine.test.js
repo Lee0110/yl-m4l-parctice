@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { PracticeEngine } = require('../src/core/practice-engine.js');
+const { PracticeEngine: EngineUnderTest } = require('../src/core/practice-engine.js');
+function PracticeEngine(opts) { return new EngineUnderTest(Object.assign({ gapMs: 1e9 }, opts || {})); }
 
 function note(pitch, start, dur, extra) {
   return Object.assign({ pitch, start_time: start, duration: dur, velocity: 90, mute: 0 }, extra || {});
@@ -223,11 +224,11 @@ test('状态提示：未配置 / 无目标 / 弹奏轨误设 / 隐藏未分手 /
   assert.equal(e.getStatus().code, 'playing_track_role');
   e.setSettings({ handMode: 'leftOnly' });
   e.setArrangementSnapshot(snapshot([track('RH', 'right', [clip('c', 0, 1, [note(60, 0, 1)])])]));
-  assert.equal(e.getStatus().code, 'no_visible_targets');
+  assert.equal(e.getStatus().code, 'missing_left'); // PRD2 §3.2：只练左手但缺左手谱
   e.setArrangementSnapshot(snapshot([track('UN', 'unsplit', [clip('c', 0, 1, [note(60, 0, 1)])])]));
   let st = e.getStatus();
-  assert.equal(st.code, 'hidden_unsplit');
-  assert.equal(st.count, 1);
+  assert.equal(st.code, 'missing_left'); // 只练左手且没有左手目标：中央提示缺左手谱
+  assert.equal(e.hiddenUnsplit, 1); // 被隐藏的未分手数量进入设置页，不做常态横幅
   e.setSettings({ handMode: 'both' });
   e.setArrangementSnapshot(snapshot([track('UN', 'unsplit', [clip('c', 0, 1, [note(60, 0, 1)])])]));
   assert.equal(e.getStatus().code, 'no_input');

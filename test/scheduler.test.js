@@ -6,7 +6,8 @@ const { MidiArbiter } = require('../src/core/engine.js');
 const { DemoScheduler } = require('../src/core/scheduler.js');
 
 function mk(arbiter) {
-  return new DemoScheduler(arbiter || new MidiArbiter());
+  // 旧语义回归使用稀疏样本，只隔离 PRD2 长间隔保护；gap 专项用默认 100ms 在文件末尾验证。
+  return new DemoScheduler(arbiter || new MidiArbiter(), { gapMs: 1e9 });
 }
 function T(id, role, pitch, onsetBeat, endBeat, velocity) {
   return { id, role, pitch, onsetBeat, endBeat, velocity: velocity || 80 };
@@ -277,4 +278,75 @@ test('90 BPM 与调度延迟（墙钟波动）下正常前进不误判为定位'
   u = sch.update(tr(2.51, wallAt(2.51) + 200, true, 90), targets, ['left']);
   assert.deepEqual(u.bytes, [0x90, 64, 80]);
   assert.equal(sch.stats.locates, 0);
+});
+
+
+test('PRD2 §7.3 / E2：播放调度长间隔丢失连续性，不补发越过的短音，只放旧自动音', () => {
+  const arb = new MidiArbiter();
+  const sch = new DemoScheduler(arb); // 默认 100ms 保护阈值
+  const targets = [];
+  for (let i = 0; i < 32; i++) {
+    targets.push(T('n' + i, 'left', 60 + i % 12, 0.25 + i * 0.25, 0.30 + i * 0.25));
+  }
+  let u = sch.update(trAt(0, false), targets, ['left']);
+  u = sch.update(trAt(0.25, true), targets, ['left']);
+  assert.equal(sch.getActiveVoices().length, 1); // 第一个短音在正常 tick 内完成
+  // 5 秒没有任何播放调度样本；宿主已到第 10 拍。
+  u = sch.update({ beat: 10, wallMs: 100 + 0.25 * 500 + 5000, playing: true, bpm: 120 }, targets, ['left']);
+  assert.equal(u.jumpKind, 'gap');
+  // 只允许安全释放跨越长间隔前仍活动的旧音（此处 n0 尚未到 0.30 结束）；不得有任何过期起音。
+  assert.equal(u.events.filter(e => e.type === 'on').length, 0);
+  assert.deepEqual(u.events.filter(e => e.type === 'off').map(e => e.targetId), ['n0']);
+  assert.deepEqual(u.bytes, [0x80, 60, 0]);
+  assert.equal(sch.getActiveVoices().length, 0);
+  assert.equal(sch.stats.triggered, 1);
+  assert.ok(sch.stats.gaps >= 1);
+  // 恢复后位于 10.0 没有恰好起音；12.0 是有效短音 n? 4.0 起音等已越过，不补。
+  u = sch.update({ beat: 10.1, wallMs: 100 + 0.25 * 500 + 5000 + 50, playing: true, bpm: 120 }, targets, ['left']);
+  assert.deepEqual(u.bytes, []);
+  // 下一个未来的正常起音只触发一次。
+  let nextOn = null;
+  for (const t of targets) if (t.onsetBeat > 10.1 && (!nextOn || t.onsetBeat < nextOn.onsetBeat)) nextOn = t;
+  if (nextOn) {
+    const w = 100 + 0.25 * 500 + 5000 + 50 + (nextOn.onsetBeat - 10.1) * 500;
+    u = sch.update({ beat: nextOn.onsetBeat + 0.005, wallMs: w + 2.5, playing: true, bpm: 120 }, targets, ['left']);
+    assert.deepEqual(u.events.filter(e => e.type === 'on').map(e => e.targetId), [nextOn.id]);
+    u = sch.update({ beat: nextOn.onsetBeat + 0.01, wallMs: w + 5, playing: true, bpm: 120 }, targets, ['left']);
+    assert.deepEqual(u.events.filter(e => e.type === 'on'), []);
+  }
+});
+
+test('PRD2 §7.3：阈值边界 100ms 内正常前进仍触发；超过 100ms 即使拍位前进量相符也按 gap 重同步', () => {
+  const targets = [T('short', 'left', 60, 0.1, 0.15)];
+  const s1 = new DemoScheduler(new MidiArbiter());
+  s1.update(trAt(0, false), targets, ['left']);
+  s1.update(trAt(0, true), targets, ['left']);
+  let u = s1.update({ beat: 0.2, wallMs: 100 + 0.0 * 500 + 100, playing: true, bpm: 120 }, targets, ['left']);
+  assert.equal(u.jumpKind, null);
+  assert.deepEqual(u.events.filter(e => e.type === 'on').map(e => e.targetId), ['short']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80, 0x80, 60, 0]); // 在墙钟 100ms 间隔内，短音仍正常处理
+  const s2 = new DemoScheduler(new MidiArbiter());
+  s2.update(trAt(0, false), targets, ['left']);
+  s2.update(trAt(0, true), targets, ['left']);
+  u = s2.update({ beat: 0.2, wallMs: 100 + 101, playing: true, bpm: 120 }, targets, ['left']);
+  assert.equal(u.jumpKind, 'gap');
+  assert.deepEqual(u.bytes, []);
+});
+
+test('PRD2 §7.3：长间隔期间仍在按住的长音自动音安全释放，但不影响现场按住来源', () => {
+  const arb = new MidiArbiter();
+  const sch = new DemoScheduler(arb);
+  const targets = [T('long', 'left', 60, 0, 8), T('future', 'left', 64, 2, 3)];
+  sch.update(trAt(0, false), targets, ['left']);
+  let u = sch.update(trAt(0, true), targets, ['left']);
+  assert.deepEqual(u.bytes, [0x90, 60, 80]);
+  arb.liveNoteOn(0, 60, 100, [0x90, 60, 100]);
+  u = sch.update({ beat: 3, wallMs: 100 + 1500, playing: true, bpm: 120 }, targets, ['left']);
+  assert.equal(u.jumpKind, 'gap');
+  // 示范来源释放，但同键现场仍按住：最终 Note Off 暂缓，future 未补发
+  assert.deepEqual(u.bytes, []);
+  assert.equal(sch.getActiveVoices().length, 0);
+  assert.equal(arb.getCounts(0, 60).demo, 0);
+  assert.equal(arb.getCounts(0, 60).live, 1);
+  assert.deepEqual(arb.liveNoteRelease(0, 60, [0x80, 60, 0]), [0x80, 60, 0]);
 });

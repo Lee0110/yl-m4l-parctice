@@ -153,7 +153,7 @@ dist/
   - `dist/YL-Practice.amxd`：Live 拖入设备链即可加载，自包含。
   - `build/YL-Practice.maxpat` / `build/core.bundle.js` / `build/ui.bundle.js`：可读源码、调试用。
 - `.amxd` 格式：`ampf`(4 字节 "mmmm" 类型，MIDI Effect) + `meta`(4 字节) + `ptch`(UTF-8 patcher JSON + NUL)，小端长度字段。M0 先验证 Live 12.4.3 能加载与保存后回写状态。
-- 测试：统一入口 `npm test`（`node tools/verify.mjs`：先重建并写清单，再跑 `test/*.test.js`）；直接 `node --test` 时产物测试会校清单哈希并提示过期。验收 T01–T13 的 Live 操作与真机项记录在 `docs/verification.md`。虚拟输入只覆盖事件路径，手感/延迟以 ASM49 + 实际音源 + 实际缓冲区手测为准。
+- 测试：统一入口 `npm test`（`node tools/verify.mjs`：先重建并写清单，再跑 `test/*.test.js`）；直接 `node --test` 时产物测试会校清单哈希并提示过期。验收 T01–T13 的 Live 操作与真机项记录在 `docs/01-m4l-practice-device/verification.md`。虚拟输入只覆盖事件路径，手感/延迟以 ASM49 + 实际音源 + 实际缓冲区手测为准。
 
 ## 5. M0 范围与验证项
 
@@ -167,4 +167,4 @@ M0 必须实测并回填「结论」的假设：
 4. `[pcontrol]` + 子 patcher `thispatcher` 的浮窗可正常打开/关闭/重开/缩放，关闭窗口不停止核心轮询与 MIDI 转发；中文文案可渲染。
 5. LOM 读取 Arrangement clips 的属性可用性与循环/静音语义（M0 做最小读取自检，细节在 M1 用测试素材复核）。
 
-以上未验证前，不进入 M1 的正式功能开发；M0 结果写入 `docs/verification.md`。
+以上未验证前，不进入 M1 的正式功能开发；M0 结果写入 `docs/01-m4l-practice-device/verification.md`。

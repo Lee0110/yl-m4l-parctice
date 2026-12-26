@@ -1,0 +1,35 @@
+{
+  "note": "离线合成基准；只反映 Node VM 的窗口查询/判定工作量，不是 Live 的 CPU、GPU 或帧时间。",
+  "totalTargets": 50000,
+  "targetsPerBeat": 40,
+  "indexBuildMs": 22.64,
+  "heapDeltaMB": 17.38,
+  "display16": {
+    "avgMs": 0.0819,
+    "totalMs": 8.19,
+    "samples": 100,
+    "occurrences": 840,
+    "targetsScanned": 84000,
+    "treeNodesVisited": 85600,
+    "truncated": false
+  },
+  "displayLoop": {
+    "avgMs": 0.1356,
+    "occurrences": 840,
+    "targetsScanned": 25000,
+    "treeNodesVisited": 18500,
+    "truncated": false
+  },
+  "judgeQuery": {
+    "avgMs": 0.0006,
+    "samples": 1000,
+    "candidates": 1,
+    "targetsScanned": 1000,
+    "treeNodesVisited": 0
+  },
+  "judgeEvaluate": {
+    "avgMs": 0.00037,
+    "samples": 10000,
+    "candidatesPerEval": 1
+  }
+}

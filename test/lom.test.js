@@ -357,3 +357,21 @@ test('CR-09：音符读取失败记录出错片段的路径与轨道/片段信�
   assert.equal(err.trackName, 'LH');
   assert.match(err.error, /boom notes/);
 });
+
+test('PRD2 评审：MaxLomGateway 的元数据读取不再把空数组/非数值/缺失伪装成 0 或空串', () => {
+  class EmptyAPI { getcount() { return []; } get() { return []; } getstring() { return []; } }
+  const g1 = new MaxLomGateway(EmptyAPI);
+  assert.throws(() => g1.getCount('live_set', 'tracks'), /empty LiveAPI result/);
+  assert.throws(() => g1.getNumber('live_set tracks 0', 'start_time'), /empty LiveAPI result/);
+  assert.throws(() => g1.getString('live_set tracks 0', 'name'), /empty LiveAPI result/);
+  class MissingAPI { getcount() { return undefined; } get() { return [undefined]; } getstring() { return undefined; } }
+  const g2 = new MaxLomGateway(MissingAPI);
+  assert.throws(() => g2.getCount('live_set', 'tracks'), /missing LiveAPI value/);
+  assert.throws(() => g2.getNumber('live_set tracks 0', 'start_time'), /missing LiveAPI value/);
+  assert.throws(() => g2.getString('live_set tracks 0', 'name'), /missing LiveAPI string/);
+  class BadAPI { getcount() { return ['lots']; } get() { return ['not-a-number']; } getstring() { return ['ok']; } }
+  const g3 = new MaxLomGateway(BadAPI);
+  assert.throws(() => g3.getCount('live_set', 'tracks'), /non-numeric/);
+  assert.throws(() => g3.getNumber('live_set tracks 0', 'start_time'), /non-numeric/);
+  assert.equal(g3.getString('live_set tracks 0', 'name'), 'ok');
+});

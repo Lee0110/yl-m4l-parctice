@@ -80,10 +80,65 @@ test('产物：核心与窗口嵌入源码为 v8/v8ui 自包含形式', () => {
   assert.match(setup.text, /window size 80 70 1200 850/);
 });
 
+test('PRD2 产物：metro 仅由核心资格后的消息启动；pattrstorage/窗口握手/设备面板接线完整', () => {
+  const patcher = JSON.parse(fs.readFileSync(path.join(root, 'build', 'YL-Practice.maxpat'), 'utf8')).patcher;
+  const boxes = patcher.boxes.map(b => b.box);
+  const core = boxes.find(b => b.text && b.text.startsWith('v8 '));
+  assert.equal(core.text, 'v8 5 1 @embed 1');
+  const metro = boxes.find(b => b.text === 'metro 5');
+  assert.ok(metro, 'metro 5 exists');
+  const lines = patcher.lines.map(l => l.patchline);
+  const lineInto = (destId, inlet) => lines.filter(l => l.destination[0] === destId && l.destination[1] === (inlet === undefined ? l.destination[1] : inlet));
+  const metroInputs = lineInto(metro.id).map(l => l.source[0]);
+  assert.deepEqual(metroInputs, [core.id], '只有核心可用 start/interval/stop 控制 metro，loadbang 不启动高频时钟');
+  assert.ok(lines.some(l => l.source[0] === core.id && l.source[1] === 2 && l.destination[0] === metro.id));
+  // pattr/pattrstorage：隐藏 Blob 存储；pattr -> prepend ylState -> core；core outlet3 -> pattr。
+  const pattr = boxes.find(b => b.text && b.text.startsWith('pattr '));
+  const storage = boxes.find(b => b.text && b.text.startsWith('pattrstorage '));
+  const prepend = boxes.find(b => b.text === 'prepend ylState');
+  assert.ok(pattr && storage && prepend);
+  assert.match(storage.text, /parameter_enable 1/);
+  assert.equal(storage.saved_object_attributes.parameter_enable, 1);
+  assert.equal(storage.saved_attribute_attributes.valueof.parameter_type, 3); // Blob
+  assert.equal(storage.saved_attribute_attributes.valueof.parameter_initial_enable, 1);
+  assert.ok(lines.some(l => l.source[0] === core.id && l.source[1] === 3 && l.destination[0] === pattr.id));
+  assert.ok(lines.some(l => l.source[0] === pattr.id && l.destination[0] === prepend.id));
+  assert.ok(lines.some(l => l.source[0] === prepend.id && l.destination[0] === core.id));
+  // 设备路由输出和接线
+  const routeDev = boxes.find(b => b.text === 'route ylRoute ylDemo ylOpen');
+  assert.ok(routeDev);
+  assert.ok(lines.some(l => l.source[0] === core.id && l.source[1] === 4 && l.destination[0] === routeDev.id));
+  const pcontrol = boxes.find(b => b.text === 'pcontrol');
+  const routeOuts = lines.filter(l => l.source[0] === routeDev.id).map(l => [l.source[1], boxes.find(b => b.id === l.destination[0]).text]);
+  assert.deepEqual(routeOuts.find(x => x[0] === 2), [2, 'pcontrol']);
+  assert.ok(pcontrol);
+  assert.ok(boxes.some(b => b.maxclass === 'live.comment'), '动态状态 label 为原生 live.comment');
+  const liveTexts = boxes.filter(b => b.maxclass === 'live.text');
+  assert.equal(liveTexts.length, 3);
+  assert.deepEqual(liveTexts.map(b => b.text).sort(), ['急停', '打开练琴窗', '示范'].sort());
+  assert.ok(!boxes.some(b => (b.text || '').indexOf('M0 ·') >= 0));
+  // 原点下发的路由/状态消息
+  assert.ok(boxes.some(b => b.text === 'openRequest'));
+  assert.ok(boxes.some(b => b.text === 'hostActive 0'));
+  assert.ok(boxes.some(b => b.text === 'hostActive 1'));
+  assert.ok(boxes.some(b => b.text === 'hostClose'));
+  const thisDevice = boxes.find(b => b.text === 'live.thisdevice');
+  assert.ok(thisDevice && lines.some(l => l.source[0] === thisDevice.id && l.source[1] === 1));
+  // 窗口重新打开/首次载入的 hello 握手
+  const win = boxes.find(b => b.maxclass === 'newobj' && b.text === 'p 练琴窗');
+  assert.ok(win);
+  const winBoxes = win.patcher.boxes.map(b => b.box);
+  assert.ok(winBoxes.some(b => b.maxclass === 'message' && b.text === 'uiHello'));
+  assert.ok(winBoxes.some(b => b.maxclass === 'v8ui' && /function ylwin/.test(b.textfile.text)));
+});
+
 test('产物：构建不引用外部 JS 文件或第三方依赖', () => {
   const core = fs.readFileSync(path.join(root, 'build', 'core.bundle.js'), 'utf8');
+  const ui = fs.readFileSync(path.join(root, 'build', 'ui.bundle.js'), 'utf8');
   assert.doesNotMatch(core, /require\(/);
   assert.doesNotMatch(core, /node\.script/);
+  assert.doesNotMatch(core, /[ \t]+$/m, '嵌入核心包不得留有行尾空白（git diff --check）');
+  assert.doesNotMatch(ui, /[ \t]+$/m, '嵌入界面包不得留有行尾空白（git diff --check）');
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies, undefined);

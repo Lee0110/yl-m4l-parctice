@@ -4,6 +4,7 @@
  * 手部策略与默认设置（纯函数，PRD 5.5.2 / 5.1.5 / 5.8.1）。
  * 手部模式：'both' | 'leftOnly' | 'rightOnly'
  * 角色：'left' | 'right' | 'unsplit'
+ * 显示模式（PRD2 §3.3）：'hands'（左右手，默认）| 'notes'（音名）
  */
 
 var HAND_NONE = 'none';
@@ -15,6 +16,9 @@ var ROLE_LEFT = 'left';
 var ROLE_RIGHT = 'right';
 var ROLE_UNSPLIT = 'unsplit';
 
+var DISPLAY_HANDS = 'hands';
+var DISPLAY_NOTES = 'notes';
+
 var DEFAULT_SETTINGS = {
   handMode: HAND_BOTH,      // 双手
   demoOn: false,            // 示范关
@@ -25,12 +29,18 @@ var DEFAULT_SETTINGS = {
   hitMs: 40,                // 命中 ±40 ms
   earlyLateMs: 150,         // 早晚 ±150 ms
   calibrationMs: 0,         // 延迟校准 0 ms
-  showDiagnostics: false,   // 诊断页收起（UI 状态，不持久化也可）
+  displayMode: DISPLAY_HANDS, // 音块显示：左右手 / 音名
+  showDiagnostics: false,   // 诊断页默认收起（运行时状态，不随 Set 持久化，见 settings-state.js）
 };
 
 function normalizeHandMode(mode) {
   if (mode === HAND_LEFT_ONLY || mode === HAND_RIGHT_ONLY || mode === HAND_BOTH) return mode;
   return HAND_BOTH;
+}
+
+function normalizeDisplayMode(mode) {
+  if (mode === DISPLAY_HANDS || mode === DISPLAY_NOTES) return mode;
+  return DISPLAY_HANDS;
 }
 
 function normalizeSettings(settings) {
@@ -44,7 +54,11 @@ function normalizeSettings(settings) {
   s.lowKey = 36; // P0 固定 C2–C6；P1 才做音区平移
   s.hitMs = clampNumber(s.hitMs, 40, 0, 2000);
   s.earlyLateMs = clampNumber(s.earlyLateMs, 150, 0, 5000);
+  // PRD2 §5.2：命中窗口不得大于早晚窗口；超出时收紧命中窗口，不放宽早晚提示
+  if (s.hitMs > s.earlyLateMs) s.hitMs = s.earlyLateMs;
   s.calibrationMs = clampNumber(s.calibrationMs, 0, -200, 200);
+  s.displayMode = normalizeDisplayMode(s.displayMode);
+  s.showDiagnostics = !!s.showDiagnostics;
   return s;
 }
 
@@ -141,7 +155,10 @@ if (typeof module !== 'undefined' && module.exports) {
     ROLE_LEFT: ROLE_LEFT,
     ROLE_RIGHT: ROLE_RIGHT,
     ROLE_UNSPLIT: ROLE_UNSPLIT,
+    DISPLAY_HANDS: DISPLAY_HANDS,
+    DISPLAY_NOTES: DISPLAY_NOTES,
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
+    normalizeDisplayMode: normalizeDisplayMode,
     normalizeSettings: normalizeSettings,
     computePolicy: computePolicy,
     roleVisible: roleVisible,
