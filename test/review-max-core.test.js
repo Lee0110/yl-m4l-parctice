@@ -60,7 +60,7 @@ test('CR-02：LiveAPI 缺失时 MIDI 仍直通保留键事实；恢复后不重�
   assert.equal(env.context.runtimeState, 'active');
   assert.deepEqual(Array.from(env.context.engine.getLivePitches()), [60]);
   assert.equal(env.bytes().length, 3, '恢复初始化不得自动补发旧音');
-  assert.deepEqual(env.timer().slice(-2), ['interval 20', 'start']);
+  assert.deepEqual(env.timer().slice(-2), ['interval 20', '1']);
 });
 
 test('CR-03：当前拍位读取失败立即释放设备自动音，保留同音现场按住；恢复后不补发', () => {

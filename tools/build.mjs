@@ -176,7 +176,7 @@ function embeddedV8(textfile, rect, outlets, inlets) {
   return box;
 }
 
-function embeddedV8ui(textfile, rect, w, h) {
+function embeddedV8ui(textfile, rect) {
   return {
     id: newId(),
     maxclass: 'v8ui',
@@ -186,6 +186,8 @@ function embeddedV8ui(textfile, rect, w, h) {
     outlettype: [''],
     parameter_enable: 0,
     patching_rect: rect,
+    presentation: 1,
+    presentation_rect: rect.slice(),
     textfile: {
       filename: 'none',
       flags: 0,
@@ -268,8 +270,11 @@ function basePatcher(rect, title, extra) {
 }
 
 function buildWindowPatcher(uiCode) {
-  const patcher = basePatcher([0.0, 0.0, 1120.0, 780.0], '练琴窗', {
-    openinpresentation: 0,
+  // 只定义首次打开的尺寸。之后由 v8ui 跟随宿主窗口，不能反向重设窗口大小。
+  const [left, top, width, height] = [80, 70, 1120, 780];
+  const patcher = basePatcher([0, 0, width, height], '练琴窗', {
+    openinpresentation: 1,
+    openrect: [left, top, width, height],
     devicewidth: 0.0,
     toolbarvisible: 0,
     statusbarvisible: 0,
@@ -278,12 +283,12 @@ function buildWindowPatcher(uiCode) {
     assistshowspatchername: 0,
     bgcolor: [0.09, 0.10, 0.12, 1.0],
   });
-  const v8ui = embeddedV8ui(uiCode, [0.0, 0.0, 1120.0, 780.0]);
-  const inlet = newobj('inlet', [20.0, 750.0, 40.0, 22.0]);
+  const v8ui = embeddedV8ui(uiCode, [0, 0, width, height]);
+  const inlet = newobj('inlet', [600.0, 790.0, 40.0, 22.0]);
   const rUi = newobj('r ---yl_ui', [20.0, 790.0, 90.0, 22.0]);
   const loadbang = newobj('loadbang', [20.0, 830.0, 60.0, 22.0]);
   const setup = msgbox(
-    'window flags float, window flags grow, window size 80 70 1200 850, window exec',
+    `window flags float, window flags grow, window size ${left} ${top} ${left + width} ${top + height}, window exec`,
     [100.0, 830.0, 380.0, 22.0]
   );
   const thispatcher = newobj('thispatcher', [500.0, 830.0, 80.0, 22.0]);
@@ -301,6 +306,11 @@ function buildWindowPatcher(uiCode) {
     patchline(loadbang.id, 0, uiHelloMsg.id, 0),
     patchline(uiHelloMsg.id, 0, sCmd.id, 0),
   ];
+  // Presentation 只包含画布。即使宿主按锁定的补丁视图重开，也隐藏内部对象与接线。
+  for (const { box } of patcher.boxes) {
+    if (box !== v8ui) box.hidden = 1;
+  }
+  for (const { patchline } of patcher.lines) patchline.hidden = 1;
   return patcher;
 }
 
@@ -308,7 +318,7 @@ function buildDevicePatcher(coreCode, uiCode) {
   resetId();
   const patcher = basePatcher([60.0, 80.0, 860.0, 640.0], DEVICE_TITLE, {
     openinpresentation: 1,
-    devicewidth: 236.0,
+    devicewidth: 164.0,
     description: '看谱、听示范、分手跟练的 Max for Live 练琴 MIDI 效果器',
   });
 
@@ -331,10 +341,10 @@ function buildDevicePatcher(coreCode, uiCode) {
 
   // Persisted state: pattrstorage is a Stored Only Blob parameter in Live;
   // it stores the pattr dictionary/symbol state, not live notes or animation state.
-  const pattr = newobj('pattr yl_state @autorestore 1 @save 1', [40.0, 270.0, 180.0, 22.0], {
+  const pattr = newobj('pattr yl_state @autorestore 1', [40.0, 270.0, 180.0, 22.0], {
     numinlets: 1, numoutlets: 2, outlettype: ['', ''],
   });
-  const pattrStorage = newobj('pattrstorage yl_store @parameter_enable 1 @autorestore 1 @save 1', [40.0, 305.0, 280.0, 22.0], {
+  const pattrStorage = newobj('pattrstorage yl_store @parameter_enable 1 @autorestore 1 @savemode 0', [40.0, 305.0, 280.0, 22.0], {
     numinlets: 1, numoutlets: 2, outlettype: ['', ''],
     saved_object_attributes: { parameter_enable: 1, parameter_mappable: 0, client_rect: [4, 44, 358, 172], storage_rect: [583, 69, 1034, 197] },
     // Live 生成的 Blob 参数形态：Initial Enable + pattrstorage initial blob；Stored Only/不可见。
@@ -373,10 +383,10 @@ function buildDevicePatcher(coreCode, uiCode) {
   };
 
   // --- presentation (compact native device panel; theme follows Live) ---
-  const openBtn = liveText('打开练琴窗', [640.0, 20.0, 120.0, 32.0], [14.0, 12.0, 118.0, 32.0], 0);
-  const demoBtn = liveText('示范', [640.0, 60.0, 46.0, 28.0], [140.0, 14.0, 38.0, 28.0], 1);
-  const panicBtn = liveText('急停', [640.0, 100.0, 46.0, 28.0], [186.0, 14.0, 38.0, 28.0], 0);
-  const routeLabel = liveComment('', [640.0, 140.0, 220.0, 22.0], [14.0, 54.0, 210.0, 20.0]);
+  const openBtn = liveText('打开练琴窗', [640.0, 20.0, 120.0, 32.0], [12, 14, 140, 36], 0, { rounded: 18, fontsize: 14 });
+  const demoBtn = liveText('示范', [640.0, 60.0, 46.0, 28.0], [12, 60, 66, 28], 1, { rounded: 14 });
+  const panicBtn = liveText('急停', [640.0, 100.0, 46.0, 28.0], [86, 60, 66, 28], 0, { rounded: 14 });
+  const routeLabel = liveComment('', [640.0, 140.0, 220.0, 22.0], [8, 96, 148, 40], { fontsize: 11 });
   const openMsg = msgbox('openRequest', [700.0, 200.0, 120.0, 22.0]);
   const demoMsg = msgbox('devDemo $1', [640.0, 60.0, 120.0, 22.0]);
   const panicMsg = msgbox('cmd panic', [640.0, 100.0, 120.0, 22.0]);

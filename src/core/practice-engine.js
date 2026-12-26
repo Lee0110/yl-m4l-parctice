@@ -29,6 +29,7 @@ if (typeof module !== 'undefined' && module.exports) {
     DemoScheduler: __peRequired.scheduler.DemoScheduler,
     Judge: __peRequired.judge.Judge,
     buildArrangementTargets: __peRequired.score.buildArrangementTargets,
+    updateRangeCounts: __peRequired.score.updateRangeCounts,
     countTargetsByRole: __peRequired.score.countTargetsByRole,
     TargetIndex: __peRequired.targetIndex.TargetIndex,
   };
@@ -51,6 +52,7 @@ function PracticeEngine(options) {
     DemoScheduler: DemoScheduler,
     Judge: Judge,
     buildArrangementTargets: buildArrangementTargets,
+    updateRangeCounts: updateRangeCounts,
     countTargetsByRole: countTargetsByRole,
     TargetIndex: TargetIndex,
   };
@@ -132,6 +134,9 @@ PracticeEngine.prototype.setSettings = function (partial, source) {
   var beforePolicy = this._D.computePolicy(before);
   var merged = Object.assign({}, before, partial);
   this.settings = this._D.normalizeSettings(merged);
+  if (this.index.counts && this.settings.keyboardSize !== before.keyboardSize) {
+    this._D.updateRangeCounts(this.index.counts, this.settings);
+  }
   this.policy = this._D.computePolicy(this.settings);
   var handChanged = this.policy.handMode !== beforePolicy.handMode;
   // 角色可见集合变化时使旧匹配失效；仅改阈值/反馈不重置已命中记录。
@@ -172,7 +177,7 @@ PracticeEngine.prototype.getPolicy = function () {
 
 PracticeEngine.prototype.setArrangementSnapshot = function (snapshot) {
   this.snapshot = snapshot;
-  this.index = this._D.buildArrangementTargets(snapshot);
+  this.index = this._D.buildArrangementTargets(snapshot, this.settings);
   this.scoreVersion++;
   this._rebuildIndexes(true);
   return this.index;
@@ -189,7 +194,7 @@ PracticeEngine.prototype.setPublishedIndex = function (publication) {
   if (!(newVersion > this.scoreVersion)) return false;
   this.scoreVersion = newVersion;
   this.snapshot = publication.snapshot || this.snapshot;
-  this.index = this._D.buildArrangementTargets(this.snapshot);
+  this.index = this._D.buildArrangementTargets(this.snapshot, this.settings);
   this._rebuildIndexes(true);
   return true;
 };
@@ -408,7 +413,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev, atMs) {
   else if (result.kind === 'late') { this.stats.late++; if (!result.accent) this.stats.softLate++; }
   var eventKind = result.kind === 'none' ? 'none' : result.kind;
   this._onsetEvent(ev.note, eventKind, !!result.accent, now, result);
-  // 有界：最多 49 键的每键最新事件；过期在 getFeedbackView 清理。
+  // 所有 MIDI 音高各保留一次最新事件，显示音域由浮窗决定。
   if (Object.keys(this._onsetByPitch).length > 128) this._pruneOnsets(now);
 };
 

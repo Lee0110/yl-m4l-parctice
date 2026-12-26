@@ -77,7 +77,7 @@ test('状态编码为无空格 base64url 并完整往返', () => {
   const fpA = SS.fingerprintTrack(fixture().lh);
   const fpB = SS.fingerprintTrack(fixture().rh);
   const st = SS.createState({
-    handMode: 'leftOnly', demoOn: true, accompanyOn: true, previewBeats: 16,
+    handMode: 'leftOnly', demoOn: true, accompanyOn: true, previewBeats: 16, keyboardSize: 88,
     displayMode: 'notes', feedbackOn: false, calibrationMs: -35,
     hitMs: 30, earlyLateMs: 90, showDiagnostics: true,
   });
@@ -99,7 +99,7 @@ test('状态编码为无空格 base64url 并完整往返', () => {
   assert.deepEqual(decoded, {
     version: 1,
     settings: {
-      handMode: 'leftOnly', demoOn: true, accompanyOn: true, previewBeats: 16, lowKey: 36,
+      handMode: 'leftOnly', demoOn: true, accompanyOn: true, previewBeats: 16, keyboardSize: 88, lowKey: 21,
       displayMode: 'notes', feedbackOn: false, hitMs: 30, earlyLateMs: 90, calibrationMs: -35,
       showDiagnostics: false,
     },
@@ -293,7 +293,7 @@ test('持久偏好随状态恢复；诊断开关不持久化；恢复不触发�
   ]);
   assert.deepEqual(view.applied, { u1: 'left', u2: 'right' });
   assert.deepEqual(b.getState().settings, {
-    handMode: 'leftOnly', demoOn: true, accompanyOn: true, previewBeats: 16, lowKey: 36,
+    handMode: 'leftOnly', demoOn: true, accompanyOn: true, previewBeats: 16, keyboardSize: 49, lowKey: 36,
     displayMode: 'notes', feedbackOn: false, hitMs: 35, earlyLateMs: 120, calibrationMs: -25,
     showDiagnostics: false,
   });

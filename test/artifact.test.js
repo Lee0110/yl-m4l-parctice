@@ -32,6 +32,16 @@ test('产物：dist/YL-Practice.amxd 是合法的 ampf/meta/ptch 容器', () => 
   const patcher = JSON.parse(chunks[2].data.subarray(0, chunks[2].data.length - 1).toString('utf8')).patcher;
   assert.equal(patcher.title, 'YL 练琴');
   assert.equal(patcher.openinpresentation, 1);
+  const win = patcher.boxes.find(({ box }) => box.text === 'p 练琴窗').box.patcher;
+  assert.equal(win.openinpresentation, 1);
+  const boxes = win.boxes.map(({ box }) => box);
+  const canvas = boxes.find(b => b.maxclass === 'v8ui');
+  assert.deepEqual(boxes.filter(b => b.presentation || !b.hidden), [canvas]);
+  assert.equal(canvas.presentation, 1);
+  assert.ok(!canvas.hidden);
+  assert.deepEqual(canvas.presentation_rect, canvas.patching_rect);
+  assert.deepEqual(canvas.presentation_rect, [0, 0, ...win.openrect.slice(2)]);
+  assert.ok(win.lines.length && win.lines.every(({ patchline }) => patchline.hidden === 1));
 });
 
 test('产物：所有 patchline 端点存在，对象 id 唯一', () => {
@@ -90,13 +100,15 @@ test('PRD2 产物：metro 仅由核心资格后的消息启动；pattrstorage/�
   const lines = patcher.lines.map(l => l.patchline);
   const lineInto = (destId, inlet) => lines.filter(l => l.destination[0] === destId && l.destination[1] === (inlet === undefined ? l.destination[1] : inlet));
   const metroInputs = lineInto(metro.id).map(l => l.source[0]);
-  assert.deepEqual(metroInputs, [core.id], '只有核心可用 start/interval/stop 控制 metro，loadbang 不启动高频时钟');
+  assert.deepEqual(metroInputs, [core.id], '只有核心可用 1/interval/stop 控制 metro，loadbang 不启动高频时钟');
   assert.ok(lines.some(l => l.source[0] === core.id && l.source[1] === 2 && l.destination[0] === metro.id));
   // pattr/pattrstorage：隐藏 Blob 存储；pattr -> prepend ylState -> core；core outlet3 -> pattr。
   const pattr = boxes.find(b => b.text && b.text.startsWith('pattr '));
   const storage = boxes.find(b => b.text && b.text.startsWith('pattrstorage '));
   const prepend = boxes.find(b => b.text === 'prepend ylState');
   assert.ok(pattr && storage && prepend);
+  assert.doesNotMatch(pattr.text + ' ' + storage.text, /@save\b/);
+  assert.match(storage.text, /@savemode 0/);
   assert.match(storage.text, /parameter_enable 1/);
   assert.equal(storage.saved_object_attributes.parameter_enable, 1);
   assert.equal(storage.saved_attribute_attributes.valueof.parameter_type, 3); // Blob

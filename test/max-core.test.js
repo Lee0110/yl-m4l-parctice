@@ -26,7 +26,68 @@ test('max-core：从第一条 MIDI 起透传；未 init 也能收；init 后按�
   assert.equal(snap.beatValid, 1);
   assert.equal(snap.handMode, 'both');
   assert.equal(snap.route.state, 'active');
-  assert.deepEqual(env.timer().slice(0, 2), ['interval 20', 'start']);
+  assert.deepEqual(env.timer().slice(0, 2), ['interval 20', '1']);
+});
+
+test('键数通过设置命令推送至快照，重载 Set 恢复选择', () => {
+  const env = emptyEnv();
+  env.context.init();
+  env.tick(20);
+  env.uiHello();
+  assert.equal(env.snap().keyboardSize, 49);
+  for (const size of [61, 88]) {
+    env.uiAck();
+    env.context.cmd('set', 'keyboardSize', String(size));
+    env.tick(40);
+    assert.equal(env.snap().keyboardSize, size);
+    const restored = emptyEnv();
+    restored.context.ylState(env.persisted());
+    restored.context.init();
+    restored.tick(20);
+    restored.uiHello();
+    assert.equal(restored.snap().keyboardSize, size);
+  }
+});
+
+test('metro 左入口整数启动即同步回首拍时不重入启动，起播可改间隔且能关闭', () => {
+  const env = emptyEnv({ is_playing: 1 });
+  const record = env.context.outlet;
+  env.context.outlet = (out, ...args) => {
+    record(out, ...args);
+    if (out === 2 && args[0] === 1) {
+      assert.equal(env.context.timerOn, true);
+      env.context.bang();
+    }
+  };
+  env.context.init();
+  assert.deepEqual(env.timer(), ['interval 20', '1', 'interval 5']);
+  assert.equal(env.context.timerMs, 5);
+  env.context.hostClose();
+  assert.equal(env.timer().at(-1), 'stop');
+});
+
+test('已确认窗口长时间静止后关闭，首个变化只探测一次，旧 ACK 不能恢复推送', () => {
+  const env = emptyEnv();
+  env.context.init();
+  env.tick(20);
+  env.uiHello();
+  env.uiAck();
+  env.run(2000, 20);
+  assert.equal(env.messages('ylwake').length, 0);
+  env.seek(8);
+  env.run(300, 20);
+  assert.equal(env.messages('ylwake').length, 1);
+  env.uiAck(); // 重复确认上一帧
+  env.context.uiAck(env.snap().seq + 1); // 未发出的未来序号
+  env.sendMidi([144, 62, 80]);
+  env.play(8);
+  env.run(2000, 5);
+  assert.equal(env.messages('ylwake').length, 1);
+  assert.equal(env.messages('ylsnap').length, 1);
+  assert.equal(env.messages('ylwin').length, 1);
+  env.uiHello();
+  assert.equal(env.snap().playing, 1);
+  assert.deepEqual(env.snap().livePitches, [62]);
 });
 
 test('max-core：原始字节按序透传（Note/CC/Bend/Aftertouch/SysEx/运行状态/实时）', () => {

@@ -76,6 +76,90 @@ function connect(env) {
   return { ui, g, out, deliver, flushUiCommands, paint, click, tick };
 }
 
+test('浮窗静置 2 秒：只有 redraw 才绘制，实按、起播和设置应分别唤醒并恢复确认', () => {
+  for (const trigger of ['midi', 'play', 'set']) {
+    const env = makeEnv({ tracks: [{ id: 101, name: 'Piano', own: true }] });
+    env.context.init();
+    env.tick(20);
+    const h = connect(env);
+    let repaint = false;
+    h.g.redraw = () => { repaint = true; };
+    function drawIfRequested() {
+      h.deliver();
+      if (!repaint) return false;
+      repaint = false;
+      h.paint();
+      return true;
+    }
+    h.paint();
+    assert.ok(drawIfRequested());
+    env.run(2000, 20);
+    assert.equal(drawIfRequested(), false);
+    const frames = env.messages('ylsnap').length;
+    if (trigger === 'midi') env.sendMidi([144, 62, 80]);
+    if (trigger === 'play') env.play(0);
+    if (trigger === 'set') env.context.cmd('set', 'feedbackOn', 0);
+    env.tick(20);
+    assert.equal(env.messages('ylwake').length, 1, trigger);
+    assert.equal(env.messages('ylsnap').length, frames);
+    assert.ok(drawIfRequested(), '仅请求一次绘制 ' + trigger);
+    assert.ok(drawIfRequested(), '重连后收到新快照 ' + trigger);
+    assert.equal(env.messages('ylsnap').length, frames + 1);
+    assert.equal(env.context.uiPendingSeq, 0);
+    if (trigger === 'midi') assert.deepEqual(Array.from(h.ui.snap.livePitches), [62]);
+    if (trigger === 'play') assert.equal(h.ui.snap.playing, true);
+    if (trigger === 'set') assert.equal(h.ui.snap.feedbackOn, false);
+  }
+});
+
+test('新 Set 静置后从空态选第 2 轨，完成后能显示谱面并切换示范', () => {
+  const env = makeEnv({ tracks: [
+    { id: 101, name: 'Kontakt 7', own: true },
+    { id: 202, name: 'MIDI', clips: [{ id: 303, start_time: 0, end_time: 8,
+      notes: [{ note_id: 1, pitch: 60, start_time: 1, duration: 1, velocity: 80 }] }] },
+  ], values: { is_playing: 0, current_song_time: 0 } });
+  env.context.init();
+  const h = connect(env);
+  let dirty = false;
+  h.g.redraw = () => { dirty = true; };
+  function settle() {
+    for (let i = 0; i < 20; i++) {
+      env.tick(20);
+      h.deliver();
+      if (dirty) { dirty = false; h.paint(); }
+    }
+    env.run(2000, 20);
+  }
+  h.paint();
+  settle();
+  h.click(r => r.action === 'statusBtn' && r.a === 'settings');
+  settle();
+  h.click(r => r.action === 'roleSelect' && r.a === '202' && r.b === 'right');
+  settle();
+  h.click(r => r.action === 'applyRoles');
+  settle();
+  assert.equal(h.ui.snap.chart.total, 1);
+  assert.equal(h.ui.winData.occurrences.length, 1);
+  for (const size of [61, 88, 49]) {
+    h.click(r => r.action === 'settingsToggle');
+    settle();
+    h.click(r => r.a === 'keyboardSize' && r.b === size);
+    settle();
+    assert.equal(h.ui.snap.keyboardSize, size);
+    assert.ok(h.g.texts.includes(size + ' 键'));
+    h.click(r => r.action === 'applyRoles');
+    settle();
+    assert.equal(h.ui.uiLastView.keyboard.keyboardSize, size);
+    assert.equal(h.ui.snap.chart.total, 1);
+  }
+  h.click(r => r.a === 'demoOn');
+  settle();
+  assert.equal(h.ui.snap.demoOn, true);
+  h.click(r => r.action === 'panic');
+  settle();
+  assert.equal(h.ui.snap.demoOn, false);
+});
+
 test('核心↔浮窗联动：真实 ylsnap/ylwin/yltracks 绘制不抛错，UI 点击驱动核心并可恢复快照', () => {
   const env = makeEnv({
     tracks: [

@@ -412,6 +412,7 @@ var SS = (function () {
       demoOn: s.demoOn,
       accompanyOn: s.accompanyOn,
       previewBeats: s.previewBeats,
+      keyboardSize: s.keyboardSize,
       lowKey: s.lowKey,
       displayMode: s.displayMode,
       feedbackOn: s.feedbackOn,

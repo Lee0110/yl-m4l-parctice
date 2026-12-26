@@ -1,0 +1,6 @@
+# Keep hashed build inputs and generated text identical across Windows and macOS.
+*.js text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.maxpat text eol=lf
+*.amxd binary

@@ -312,7 +312,8 @@ var DEFAULT_SETTINGS = {
   demoOn: false,            // 示范关
   accompanyOn: false,       // 伴弹关
   previewBeats: 8,          // 预览 8 拍
-  lowKey: 36,               // 低键 MIDI 36 (C2)
+  keyboardSize: 49,         // 仅影响显示音域，不改变 MIDI 音高
+  lowKey: 36,               // 由键数派生，兼容旧 Set
   feedbackOn: true,         // 反馈开
   hitMs: 40,                // 命中 ±40 ms
   earlyLateMs: 150,         // 早晚 ±150 ms
@@ -339,7 +340,8 @@ function normalizeSettings(settings) {
   s.feedbackOn = !!s.feedbackOn;
   if (s.handMode === HAND_BOTH) s.accompanyOn = false; // 双手模式伴弹忽略并置关
   if ([4, 8, 16].indexOf(s.previewBeats) < 0) s.previewBeats = 8;
-  s.lowKey = 36; // P0 固定 C2–C6；P1 才做音区平移
+  if ([49, 61, 88].indexOf(s.keyboardSize) < 0) s.keyboardSize = DEFAULT_SETTINGS.keyboardSize;
+  s.lowKey = s.keyboardSize === 88 ? 21 : 36;
   s.hitMs = clampNumber(s.hitMs, 40, 0, 2000);
   s.earlyLateMs = clampNumber(s.earlyLateMs, 150, 0, 5000);
   // PRD2 §5.2：命中窗口不得大于早晚窗口；超出时收紧命中窗口，不放宽早晚提示
@@ -869,6 +871,7 @@ var SS = (function () {
       demoOn: s.demoOn,
       accompanyOn: s.accompanyOn,
       previewBeats: s.previewBeats,
+      keyboardSize: s.keyboardSize,
       lowKey: s.lowKey,
       displayMode: s.displayMode,
       feedbackOn: s.feedbackOn,
@@ -1367,6 +1370,7 @@ function truthy(v) {
  * 不修改传入的 clip/notes。
  */
 function unfoldClip(clip, ctx, outTargets, stats) {
+  if (!stats.byPitch) stats.byPitch = [];
   if (!clip) return;
   if (clip.is_midi_clip === 0 || clip.is_midi_clip === false) {
     stats.clipsNonMidi++;
@@ -1484,8 +1488,7 @@ function unfoldClip(clip, ctx, outTargets, stats) {
       outTargets.push(target);
       stats.targets++;
       stats.byRole[ctx.role]++;
-      if (pitch < 36) stats.belowRange++;
-      if (pitch > 84) stats.aboveRange++;
+      stats.byPitch[pitch] = (stats.byPitch[pitch] || 0) + 1;
     }
   }
 }
@@ -1495,7 +1498,7 @@ function unfoldClip(clip, ctx, outTargets, stats) {
  * snapshot: { tracks: [ { index, name, key?, role, isPlayingTrack?, clips: [...] } ] }
  * 返回 { targets, counts, issues }
  */
-function buildArrangementTargets(snapshot) {
+function buildArrangementTargets(snapshot, settings) {
   var tracks = (snapshot && snapshot.tracks) || [];
   var targets = [];
   var issues = [];
@@ -1514,6 +1517,7 @@ function buildArrangementTargets(snapshot) {
     targets: 0,
     belowRange: 0,
     aboveRange: 0,
+    byPitch: [],
     byRole: { left: 0, right: 0, unsplit: 0 },
   };
 
@@ -1551,7 +1555,19 @@ function buildArrangementTargets(snapshot) {
     return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
   });
 
+  updateRangeCounts(stats, settings);
   return { targets: targets, counts: stats, issues: issues };
+}
+
+// 调用方传入归一化设置。切换键数只访问 MIDI 音高桶，无需重读谱面或重建索引。
+function updateRangeCounts(stats, settings) {
+  var low = settings && settings.lowKey === 21 ? 21 : 36;
+  var size = settings && settings.keyboardSize;
+  var end = low + (size === 61 || size === 88 ? size : 49);
+  stats.belowRange = 0;
+  stats.aboveRange = 0;
+  for (var i = 0; i < low; i++) stats.belowRange += stats.byPitch[i] || 0;
+  for (var j = end; j < 128; j++) stats.aboveRange += stats.byPitch[j] || 0;
 }
 
 function countTargetsByRole(targets, role) {
@@ -1572,6 +1588,7 @@ function filterVisibleTargets(targets, policy) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     buildArrangementTargets: buildArrangementTargets,
+    updateRangeCounts: updateRangeCounts,
     unfoldClip: unfoldClip,
     countTargetsByRole: countTargetsByRole,
     filterVisibleTargets: filterVisibleTargets,
@@ -4166,6 +4183,7 @@ function PracticeEngine(options) {
     DemoScheduler: DemoScheduler,
     Judge: Judge,
     buildArrangementTargets: buildArrangementTargets,
+    updateRangeCounts: updateRangeCounts,
     countTargetsByRole: countTargetsByRole,
     TargetIndex: TargetIndex,
   };
@@ -4247,6 +4265,9 @@ PracticeEngine.prototype.setSettings = function (partial, source) {
   var beforePolicy = this._D.computePolicy(before);
   var merged = Object.assign({}, before, partial);
   this.settings = this._D.normalizeSettings(merged);
+  if (this.index.counts && this.settings.keyboardSize !== before.keyboardSize) {
+    this._D.updateRangeCounts(this.index.counts, this.settings);
+  }
   this.policy = this._D.computePolicy(this.settings);
   var handChanged = this.policy.handMode !== beforePolicy.handMode;
   // 角色可见集合变化时使旧匹配失效；仅改阈值/反馈不重置已命中记录。
@@ -4287,7 +4308,7 @@ PracticeEngine.prototype.getPolicy = function () {
 
 PracticeEngine.prototype.setArrangementSnapshot = function (snapshot) {
   this.snapshot = snapshot;
-  this.index = this._D.buildArrangementTargets(snapshot);
+  this.index = this._D.buildArrangementTargets(snapshot, this.settings);
   this.scoreVersion++;
   this._rebuildIndexes(true);
   return this.index;
@@ -4304,7 +4325,7 @@ PracticeEngine.prototype.setPublishedIndex = function (publication) {
   if (!(newVersion > this.scoreVersion)) return false;
   this.scoreVersion = newVersion;
   this.snapshot = publication.snapshot || this.snapshot;
-  this.index = this._D.buildArrangementTargets(this.snapshot);
+  this.index = this._D.buildArrangementTargets(this.snapshot, this.settings);
   this._rebuildIndexes(true);
   return true;
 };
@@ -4523,7 +4544,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev, atMs) {
   else if (result.kind === 'late') { this.stats.late++; if (!result.accent) this.stats.softLate++; }
   var eventKind = result.kind === 'none' ? 'none' : result.kind;
   this._onsetEvent(ev.note, eventKind, !!result.accent, now, result);
-  // 有界：最多 49 键的每键最新事件；过期在 getFeedbackView 清理。
+  // 所有 MIDI 音高各保留一次最新事件，显示音域由浮窗决定。
   if (Object.keys(this._onsetByPitch).length > 128) this._pruneOnsets(now);
 };
 
@@ -5537,10 +5558,12 @@ function setTimer(ms) {
     return;
   }
   if (!timerOn) {
-    outlet(2, 'interval', ms);
-    outlet(2, 'start');
+    // Max metro 左入口以非零整数启动，可能同步返回首个 bang。
+    // 先提交状态，避免首拍内 syncTimer 再次启动自身。
     timerOn = true;
     timerMs = ms;
+    outlet(2, 'interval', ms);
+    outlet(2, 1);
   } else if (timerMs !== ms) {
     outlet(2, 'interval', ms);
     timerMs = ms;
@@ -5607,6 +5630,7 @@ function init() {
   windowDirty = true;
   uiDirty = true;
   uiPendingSeq = 0;
+  uiAckedSeq = 0;
   stateGraceUntil = now + STATE_RESTORE_GRACE_MS;
   if (persistedState && !persistedApplied && !userTouched) applyPersistedState();
   else publishScoreNow(now);
@@ -5627,6 +5651,7 @@ function releaseRuntime(reason) {
   transport.playing = false;
   playKnown = false;
   uiPendingSeq = 0;
+  uiAckedSeq = 0;
   uiLeaseUntil = 0;
   setTimer(0);
 }
@@ -6034,7 +6059,8 @@ function pollTransport(now) {
     if (observedPlaying !== transport.playing) force = true;
   }
 
-  var uiActive = now < uiLeaseUntil;
+  // 停播静止时不会有新的 paint。最后一帧已确认的窗口仍要能感知定位。
+  var uiActive = now < uiLeaseUntil || uiCanWake();
   var needFullStopped = !transport.playing && (force || (uiActive && now - lastStopFullPollAt >= STOP_FULL_POLL_MS));
   var temp = {
     beat: transport.beat, bpm: transport.bpm, playing: transport.playing,
@@ -6125,6 +6151,10 @@ function pollTransport(now) {
 
 function uiLeaseActive(now) { return runtimeState === 'active' && initialized && now < uiLeaseUntil; }
 
+function uiCanWake() {
+  return uiAckedSeq > 0 && uiAckedSeq === uiSeq && uiPendingSeq === 0;
+}
+
 function wakeUi(now, force) {
   // 旧动画由 UI 在 uiHello/长间隔时自行清理；核心保留最近的判定/起音，
   // 刚命中后打开窗口仍能看到余留反馈。
@@ -6143,9 +6173,9 @@ function uiHello() { cmd('uiHello'); }
 
 function uiAck(seq) {
   var n = Number(seq);
-  if (!isFinite(n)) return;
-  if (n > uiAckedSeq) uiAckedSeq = n;
-  if (uiPendingSeq > 0 && n >= uiPendingSeq) uiPendingSeq = 0;
+  if (!uiPendingSeq || n !== uiPendingSeq) return;
+  uiAckedSeq = n;
+  uiPendingSeq = 0;
   uiLeaseUntil = nowMs() + UI_LEASE_MS;
 }
 
@@ -6240,6 +6270,7 @@ function buildUiSnapshot(now, currentWinId) {
     accompanyOn: (engine.settings.accompanyOn && engine.settings.handMode !== 'both') ? 1 : 0,
     feedbackOn: engine.settings.feedbackOn ? 1 : 0,
     previewBeats: engine.settings.previewBeats,
+    keyboardSize: engine.settings.keyboardSize,
     displayMode: engine.settings.displayMode,
     hitMs: engine.settings.hitMs,
     earlyLateMs: engine.settings.earlyLateMs,
@@ -6260,7 +6291,15 @@ function buildUiSnapshot(now, currentWinId) {
 }
 
 function pumpUi(now, force) {
-  if (!uiLeaseActive(now)) return;
+  if (!uiLeaseActive(now)) {
+    // 静止到期不等同于关窗。首次变化仅请求一次重绘，不排队、不发谱面。
+    // 只有窗口真的 paint 并回送 uiHello 后，才恢复最新快照。
+    if (runtimeState === 'active' && initialized && uiDirty && uiCanWake()) {
+      uiAckedSeq = 0;
+      outlet(1, 'ylwake');
+    }
+    return;
+  }
   if (!force && now < nextUiSendAt) return;
   if (uiPendingSeq > 0 && now >= uiPendingSince && now - uiPendingSince < UI_STALL_RESEND_MS) {
     // 一帧在途时不排队；等待下一次 paint 的 ack。
@@ -6410,7 +6449,7 @@ function setSetting(key, value) {
     partial[key] = String(value);
   } else if (key === 'displayMode') {
     partial[key] = String(value);
-  } else if (key === 'previewBeats' || key === 'hitMs' || key === 'earlyLateMs' || key === 'calibrationMs') {
+  } else if (key === 'keyboardSize' || key === 'previewBeats' || key === 'hitMs' || key === 'earlyLateMs' || key === 'calibrationMs') {
     partial[key] = Number(value);
   } else {
     return;
@@ -6420,7 +6459,8 @@ function setSetting(key, value) {
   persistNow();
   emitDeviceState();
   uiDirty = true;
-  windowDirty = true;
+  // 音域仅改变键盘投影，已有窗口包含全部音高。
+  if (key !== 'keyboardSize') windowDirty = true;
   if (transport.valid && transport.playing) {
     var now = nowMs();
     pumpUi(now, true);

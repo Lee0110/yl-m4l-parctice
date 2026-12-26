@@ -24,7 +24,8 @@ var DEFAULT_SETTINGS = {
   demoOn: false,            // 示范关
   accompanyOn: false,       // 伴弹关
   previewBeats: 8,          // 预览 8 拍
-  lowKey: 36,               // 低键 MIDI 36 (C2)
+  keyboardSize: 49,         // 仅影响显示音域，不改变 MIDI 音高
+  lowKey: 36,               // 由键数派生，兼容旧 Set
   feedbackOn: true,         // 反馈开
   hitMs: 40,                // 命中 ±40 ms
   earlyLateMs: 150,         // 早晚 ±150 ms
@@ -51,7 +52,8 @@ function normalizeSettings(settings) {
   s.feedbackOn = !!s.feedbackOn;
   if (s.handMode === HAND_BOTH) s.accompanyOn = false; // 双手模式伴弹忽略并置关
   if ([4, 8, 16].indexOf(s.previewBeats) < 0) s.previewBeats = 8;
-  s.lowKey = 36; // P0 固定 C2–C6；P1 才做音区平移
+  if ([49, 61, 88].indexOf(s.keyboardSize) < 0) s.keyboardSize = DEFAULT_SETTINGS.keyboardSize;
+  s.lowKey = s.keyboardSize === 88 ? 21 : 36;
   s.hitMs = clampNumber(s.hitMs, 40, 0, 2000);
   s.earlyLateMs = clampNumber(s.earlyLateMs, 150, 0, 5000);
   // PRD2 §5.2：命中窗口不得大于早晚窗口；超出时收紧命中窗口，不放宽早晚提示

@@ -91,11 +91,12 @@ function makeGraphics(size, opts) {
   return g;
 }
 
-function loadUi(size, graphicsOptions) {
+function loadUi(size, graphicsOptions, os) {
   const g = makeGraphics(size, graphicsOptions);
   const out = [];
   const clock = { now: 1000 };
   const context = {
+    max: { os: os || 'macintosh' },
     mgraphics: g,
     outlet: (...args) => { out.push(args); },
     Date: { now: () => clock.now },
@@ -280,7 +281,102 @@ test('初始化与协议：加载即 uiHello；无快照不崩；uiAck 只在 pa
   assert.equal(cmds(out).some(c => ['set', 'panic', 'applyRoles', 'settingsOpen', 'diag', 'retry'].includes(c[0])), false);
 });
 
-test('三档窗口布局：顶栏 44–52、键盘 14% clamp、判定线 80%、49 键；热区在界内、不重叠、≥28×28；窄窗规则', () => {
+test('宿主只改变浮窗尺寸，画布自动铺满，停播可缩放，关窗停查，重开恢复', () => {
+  const h = loadUi();
+  const { context: ui, g } = h;
+  const wind = { visible: true, size: [1120, 780] };
+  ui.patcher = { wind };
+  let tick = null;
+  let writes = 0;
+  ui.Task = class {
+    constructor(fn, owner) { this.run = fn.bind(owner); }
+    repeat() { assert.equal(tick, null); tick = this.run; }
+    cancel() { tick = null; }
+  };
+  ui.box = { setboxattr(name, rect) {
+    assert.equal(name, 'rect');
+    assert.deepEqual(Array.from(rect), [0, 0, ...wind.size]);
+    writes++;
+    g.size = rect.slice(2);
+    ui.onresize(...g.size);
+  } };
+  feedWin(ui, baseWin());
+  for (const keyboardSize of [49, 61, 88]) {
+    feed(ui, baseSnap({ keyboardSize, playing: 0, livePitches: [60] }));
+    ui.paint();
+    assert.equal(typeof tick, 'function');
+    for (const [W,H] of [[1157,917], [1920,1080], [1920,540], [480,720], [760,520], [1120,780]]) {
+      wind.size = [W,H];
+      const before = writes;
+      tick();
+      assert.equal(writes, before + 1);
+      assert.equal(ui.hitRegions.length, 0);
+      ui.paint();
+      const v = ui.uiLastView;
+      assert.equal(v.keyboard.width, W);
+      assert.equal(v.keyboard.y + v.keyboard.height, H);
+      assert.equal(v.keyboard.keyboardSize, keyboardSize);
+      assert.equal(v.waterfall.top, TOP);
+      assert.equal(v.waterfall.keyboardY, v.keyboard.y);
+      assert.equal(v.blocks[0].centerX, v.keyboard.keysByPitch[60].centerX);
+      assert.ok(v.liveSet[60]);
+      assertHitsValid(h, W, H, 'resize');
+      const redraws = g.redraws;
+      tick();
+      assert.equal(writes, before + 1);
+      assert.equal(g.redraws, redraws);
+    }
+  }
+  const count = writes;
+  wind.size = [0, 0];
+  tick();
+  assert.equal(writes, count);
+  wind.visible = false;
+  tick();
+  assert.equal(tick, null);
+  wind.visible = true;
+  wind.size = [1294, 913];
+  ui.paint();
+  tick();
+  ui.paint();
+  assert.equal(ui.uiLastView.keyboard.width, 1294);
+  const attrs = [];
+  ui.box.setboxattr = name => attrs.push(name);
+  wind.size = [1200, 850];
+  for (let i = 0; i < 30; i++) { h.clock.now += 33; tick(); }
+  assert.deepEqual(attrs, ['rect', 'patching_rect', 'presentation_rect']);
+  ui.notifydeleted();
+  assert.equal(tick, null);
+});
+
+test('极小浮窗等比重排不留边，命中坐标同步缩放，放大后恢复普通坐标', () => {
+  const h = loadUi();
+  const { context: ui, g } = h;
+  let scale = 1, depth = 0;
+  g.save = () => { depth++; };
+  g.restore = () => { depth--; };
+  g.scale = (x, y) => { assert.equal(x, y); scale = x; };
+  feed(ui, baseSnap({ keyboardSize: 88, playing: 0 }));
+  for (const [w, hgt] of [[300, 460], [700, 220], [240, 170], [1280, 820]]) {
+    scale = 1;
+    g.size = [w, hgt];
+    ui.onresize(w, hgt);
+    ui.paint();
+    assert.equal(depth, 0);
+    const kb = ui.uiLastView.keyboard;
+    assert.ok(Math.abs(kb.width * scale - w) < 1e-6);
+    assert.ok(Math.abs((kb.y + kb.height) * scale - hgt) < 1e-6);
+    const click = r => ui.onclick((r.x + r.w / 2) * scale, (r.y + r.h / 2) * scale, 1);
+    click(hit(h, r => r.action === 'settingsToggle'));
+    ui.paint();
+    assert.equal(ui.settingsOpen, true);
+    assertHitsValid(h, w / scale, hgt / scale, 'small');
+    click(hit(h, r => r.action === 'cancelSettings'));
+    assert.equal(ui.settingsOpen, false);
+  }
+});
+
+test('三档窗口布局：顶栏 44–52、键盘 14%、判定线 80%、49 键；热区在界内、不重叠、≥28×28；窄窗规则', () => {
   const cases = [[760, 520, true], [1120, 780, false], [1400, 900, false]];
   let prevKeyboard = null;
   for (const [W, H, compact] of cases) {
@@ -294,7 +390,7 @@ test('三档窗口布局：顶栏 44–52、键盘 14% clamp、判定线 80%、4
       assert.ok(labels.includes(must), W + ' 缺少顶栏按钮 ' + must);
     }
     const accBtn = layout.topbarButtons.find(b => b.label === '伴弹');
-    assert.ok(accBtn && accBtn.enabled === false, '双手模式伴弹应禁用');
+    assert.equal(accBtn, undefined, '双手模式隐藏不可用的伴弹');
     assert.equal(hit(h, r => isSet(r, 'accompanyOn')), undefined, '双手模式伴弹无热区');
     if (compact) {
       assert.equal(labels.some(l => /^\d+ 拍$/.test(l)), false, '窄窗预览移入设置');
@@ -306,9 +402,8 @@ test('三档窗口布局：顶栏 44–52、键盘 14% clamp、判定线 80%、4
     const v = context.uiLastView;
     assert.ok(v);
     const contentH = H - TOP;
-    const kb = Math.round(Math.max(68, Math.min(112, contentH * 0.14)));
+    const kb = Math.round(contentH * 0.14);
     assert.equal(v.keyboardHeight, kb);
-    assert.ok(kb >= 68 && kb <= 112);
     assert.equal(v.keyboardY, H - kb);
     assert.ok(Math.abs(v.judgementY - (TOP + (H - kb - TOP) * 0.8)) < 1e-6);
     assert.ok(Math.abs(v.waterfall.pixelsPerBeat - (v.judgementY - TOP) / 8) < 1e-6);
@@ -321,6 +416,35 @@ test('三档窗口布局：顶栏 44–52、键盘 14% clamp、判定线 80%、4
     if (prevKeyboard) assert.notEqual(v.keyboard, prevKeyboard, '不同尺寸键盘几何应重建');
     prevKeyboard = v.keyboard;
   }
+});
+
+test('Windows 空谱入口与设置选中态在连续重绘后可见，弹奏轨不画禁用角色', () => {
+  const h = loadUi([1120, 780], {}, 'windows');
+  const { context, g } = h;
+  const rounded = [];
+  g.rectangle_rounded = function (...args) { rounded.push(args); this.rectangle(...args); };
+  feed(context, baseSnap({ status: { code: 'no_tracks', action: 'settings' } }));
+  feedTracks(context, baseTracks().slice(0, 2));
+  context.paint();
+  assert.equal(g.face, 'Microsoft YaHei');
+  assert.equal(regionSet(h, 'demoOn', 1), undefined);
+  const btn = hit(h, r => r.action === 'statusBtn');
+  for (let i = 0; i < 2; i++) {
+    clearTexts(h);
+    context.paint();
+    const at = g.ops.findIndex(o => o.op === 'fill' && o.x === btn.x && o.y === btn.y);
+    assert.ok(at > g.ops.findIndex(o => o.op === 'fill' && o.w === 1120));
+    assert.ok(rounded.some(r => r[0] === btn.x && r[4] === btn.h));
+  }
+  clickCenter(h, btn);
+  context.paint();
+  clearTexts(h);
+  context.paint();
+  assert.ok(g.texts.includes('弹奏轨'));
+  assert.equal(g.texts.filter(t => t === '不参与').length, 1);
+  assert.ok(!g.texts.includes('▼'));
+  const role = hit(h, r => r.action === 'roleSelect' && r.b === 'left');
+  assert.ok(g.fills.some(o => o.x === role.x && o.y === role.y && nearRGB(o.color, 0x22443F)));
 });
 
 test('顶栏交互：手部三选一高亮、示范开关、伴弹仅单手可用、预览循环、急停、右键/空白忽略', () => {
@@ -1255,6 +1379,30 @@ test('文本缓存与热区失效：静态帧不重复测量文字；resize 清�
   context.paint();
   assert.equal(Object.keys(context.uiOnsets).length, 49);
   assert.equal(context.uiLastFeedback.symbols.length, 49);
+});
+
+test('不同键数的两端标签、越界文案、实按与满键余光随切换同步', () => {
+  const h = setup([760, 520], {}, { occurrences: [
+    ['lo', 'lo', 20, 5, 6, 'left', 90, 0, 0],
+    ['hi', 'hi', 109, 5, 6, 'right', 90, 0, 0],
+  ] });
+  let seq = 1;
+  for (const [keyboardSize, low, high, first, last] of [
+    [61, 36, 96, 'C2', 'C7'], [88, 21, 108, 'A0', 'C8'], [49, 36, 84, 'C2', 'C6'],
+  ]) {
+    const pitches = Array.from({ length: keyboardSize }, (_, i) => low + i);
+    const sustains = pitches.map(pitch => ({ key: 'n' + pitch, pitch, role: 'left', onsetBeat: 4, endBeat: 5 }));
+    feed(h.context, baseSnap({ seq: ++seq, keyboardSize, sustains, livePitches: [low, high] }));
+    clearTexts(h);
+    h.context.paint();
+    for (const label of [first, last]) assert.ok(h.g.texts.includes(label));
+    assert.ok(h.g.texts.some(t => t.includes('低于 ' + first)));
+    assert.ok(h.g.texts.some(t => t.includes('高于 ' + last)));
+    assert.ok(h.context.uiLastView.liveSet[low] && h.context.uiLastView.liveSet[high]);
+    feed(h.context, baseSnap({ seq: ++seq, keyboardSize }));
+    h.context.paint();
+    assert.equal(h.context.uiLastFeedback.trails.length, keyboardSize);
+  }
 });
 
 test('max_protocol：不存在未验证宿主能力时也能绘制（无路径 API、渐变抛错回退、无 DOM/定时器全局）', () => {

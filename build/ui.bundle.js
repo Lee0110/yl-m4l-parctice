@@ -12,12 +12,20 @@
  * 音块下沿对应起音、上沿对应结束；音头越过判定线后，线下部分变暗，线上剩余部分继续缩短。
  */
 
-var PRACTICE_LOW_KEY = 36;   // C2
-var PRACTICE_HIGH_KEY = 84;  // C6
+var VM_KEYBOARD_RANGES = {
+  49: { keyboardSize: 49, lowKey: 36, highKey: 84 },  // C2–C6
+  61: { keyboardSize: 61, lowKey: 36, highKey: 96 },  // C2–C7
+  88: { keyboardSize: 88, lowKey: 21, highKey: 108 }, // A0–C8
+};
+
+function vmKeyboardRange(size) {
+  return VM_KEYBOARD_RANGES[size === 61 || size === 88 ? size : 49];
+}
 var VM_TOP_BAR_HEIGHT = 48;
 var VM_KEYBOARD_RATIO = 0.14;
-var VM_KEYBOARD_MIN_HEIGHT = 68;
-var VM_KEYBOARD_MAX_HEIGHT = 112;
+function vmKeyboardHeight(height) {
+  return Math.max(1, Math.round(height * VM_KEYBOARD_RATIO));
+}
 var VM_JUDGEMENT_RATIO = 0.8;
 var VM_SYMBOL_CLEAR_MS = 620;
 var VM_SYMBOL_FADE_MS = 320;
@@ -67,13 +75,14 @@ function vmRole(role) {
 }
 
 /*
- * 49 键 C2–C6 键盘几何（纯静态，不含按键状态）。
+ * 键盘几何（纯静态，不含按键状态），缺省沿用 49 键。
  * 白键等宽；黑键中心落在相邻白键交界的白键边界上，长度为白键的 62%。
  * 返回 { whiteKeys, blackKeys, keysByPitch, totalWhites, totalBlacks, unit, ... }
  */
-function buildKeyboardLayout(x, y, width, height) {
-  var low = PRACTICE_LOW_KEY;
-  var high = PRACTICE_HIGH_KEY;
+function buildKeyboardLayout(x, y, width, height, keyboardSize) {
+  var range = vmKeyboardRange(keyboardSize);
+  var low = range.lowKey;
+  var high = range.highKey;
   var whitePitches = [];
   for (var p = low; p <= high; p++) {
     if (!isBlackKey(p)) whitePitches.push(p);
@@ -111,6 +120,7 @@ function buildKeyboardLayout(x, y, width, height) {
   }
   return {
     x: x, y: y, width: width, height: height,
+    keyboardSize: range.keyboardSize, lowKey: low, highKey: high,
     unit: unit, whiteKeys: whiteKeys, blackKeys: blackKeys, keysByPitch: keysByPitch,
     totalWhites: whiteKeys.length, totalBlacks: blackKeys.length,
   };
@@ -118,11 +128,12 @@ function buildKeyboardLayout(x, y, width, height) {
 
 var _vmKeyboardCache = { key: '', layout: null };
 
-function vmCachedKeyboard(x, y, width, height) {
-  var key = x + ',' + y + ',' + width + ',' + height;
+function vmCachedKeyboard(x, y, width, height, keyboardSize) {
+  var size = vmKeyboardRange(keyboardSize).keyboardSize;
+  var key = x + ',' + y + ',' + width + ',' + height + ',' + size;
   if (_vmKeyboardCache.key !== key || !_vmKeyboardCache.layout) {
     _vmKeyboardCache.key = key;
-    _vmKeyboardCache.layout = buildKeyboardLayout(x, y, width, height);
+    _vmKeyboardCache.layout = buildKeyboardLayout(x, y, width, height, size);
   }
   return _vmKeyboardCache.layout;
 }
@@ -228,6 +239,7 @@ function vmSameTarget(rec, block) {
  *
  * input: {
  *   x, y, width, height,          // 演奏区外框（顶栏以下）
+ *   keyboardSize,                 // 可选 49、61 或 88，只影响显示音域
  *   currentBeat, previewBeats,    // 视觉拍位（可插值）、预览拍数
  *   beatsPerBar,                  // 可选，默认 4；仅用于小节线/小节号
  *   occurrences,                  // ylwin 的可见目标（对象或数组形式）
@@ -255,8 +267,7 @@ function buildPracticeView(input) {
   var feedbackOn = input.feedbackOn !== false;
   var nowMs = vmNum(input.nowMs, 0);
 
-  var keyboardHeight = Math.round(vmClamp(height * VM_KEYBOARD_RATIO, VM_KEYBOARD_MIN_HEIGHT, VM_KEYBOARD_MAX_HEIGHT));
-  if (keyboardHeight > height) keyboardHeight = Math.max(1, Math.floor(height));
+  var keyboardHeight = vmKeyboardHeight(height);
   var keyboardY = y + height - keyboardHeight;
   var waterfallTop = y;
   var waterfallHeight = Math.max(1, keyboardY - waterfallTop);
@@ -266,7 +277,7 @@ function buildPracticeView(input) {
   if (!(ppb > 0)) ppb = 1;
   var passedBeats = passedHeight / ppb;
 
-  var keyboard = vmCachedKeyboard(x, keyboardY, width, keyboardHeight);
+  var keyboard = vmCachedKeyboard(x, keyboardY, width, keyboardHeight, input.keyboardSize);
 
   var liveSet = {};
   var livePitches = [];
@@ -275,7 +286,7 @@ function buildPracticeView(input) {
     var lp = vmNum(rawLive[li], NaN);
     if (!isFinite(lp)) continue;
     lp = Math.round(lp);
-    if (lp < 0 || lp > 127) continue;
+    if (!keyboard.keysByPitch[lp]) continue;
     if (!liveSet[lp]) { liveSet[lp] = true; livePitches.push(lp); }
   }
 
@@ -341,7 +352,7 @@ function buildPracticeView(input) {
     if (!key) {
       // 越界音：只在可见时间窗内给出两端的最近音名和额外数量
       if (yEnd >= keyboardY || yOnset <= waterfallTop) continue;
-      var bucket = occ.pitch < PRACTICE_LOW_KEY ? hintBelow : hintAbove;
+      var bucket = occ.pitch < keyboard.lowKey ? hintBelow : hintAbove;
       bucket[occ.pitch] = true;
       continue;
     }
@@ -571,11 +582,12 @@ function vmDisplayBeat(snap, nowMs) {
 }
 
 /*
- * 逐键起音反馈的纯计时视图。同键只保留最新事件（按 t，其次 seq）；symbols 最多 49 个。
+ * 逐键起音反馈的纯计时视图。当前音域内每键只保留最新事件（按 t，其次 seq）。
  * 符号：620ms 清晰 + 320ms 淡出，共 940ms；命中另有约 340ms 扩散环与短促亮芯。
  * 返回 { symbols: [...], trails: [...] }
  */
-function vmComputeFeedback(onsets, trails, nowMs) {
+function vmComputeFeedback(onsets, trails, nowMs, keyboardSize) {
+  var range = vmKeyboardRange(keyboardSize);
   var now = vmNum(nowMs, 0);
   var byPitch = {};
   var list = Array.isArray(onsets) ? onsets : [];
@@ -584,7 +596,7 @@ function vmComputeFeedback(onsets, trails, nowMs) {
     if (!ev || typeof ev !== 'object') continue;
     var pitch = vmNum(ev.pitch, NaN);
     var t = vmNum(ev.t, NaN);
-    if (!isFinite(pitch) || !isFinite(t)) continue;
+    if (!isFinite(t) || pitch % 1 !== 0 || pitch < range.lowKey || pitch > range.highKey) continue;
     if (ev.kind !== 'hit' && ev.kind !== 'early' && ev.kind !== 'late') continue;
     var seq = vmNum(ev.seq, -1);
     var cur = byPitch[pitch];
@@ -624,6 +636,7 @@ function vmComputeFeedback(onsets, trails, nowMs) {
   var rawTrails = vmNormalizeTrails(trails);
   for (var j = 0; j < rawTrails.length; j++) {
     var tr = rawTrails[j];
+    if (tr.pitch % 1 !== 0 || tr.pitch < range.lowKey || tr.pitch > range.highKey) continue;
     var tAge = now - tr.endedAt;
     if (tAge < 0) tAge = 0;
     if (tAge >= VM_TRAIL_MS) continue;
@@ -644,11 +657,11 @@ function vmComputeFeedback(onsets, trails, nowMs) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    PRACTICE_LOW_KEY: PRACTICE_LOW_KEY,
-    PRACTICE_HIGH_KEY: PRACTICE_HIGH_KEY,
+    PRACTICE_LOW_KEY: VM_KEYBOARD_RANGES[49].lowKey,
+    PRACTICE_HIGH_KEY: VM_KEYBOARD_RANGES[49].highKey,
+    vmKeyboardRange: vmKeyboardRange,
     VM_TOP_BAR_HEIGHT: VM_TOP_BAR_HEIGHT,
-    VM_KEYBOARD_MIN_HEIGHT: VM_KEYBOARD_MIN_HEIGHT,
-    VM_KEYBOARD_MAX_HEIGHT: VM_KEYBOARD_MAX_HEIGHT,
+    vmKeyboardHeight: vmKeyboardHeight,
     VM_JUDGEMENT_RATIO: VM_JUDGEMENT_RATIO,
     VM_SYMBOL_CLEAR_MS: VM_SYMBOL_CLEAR_MS,
     VM_SYMBOL_FADE_MS: VM_SYMBOL_FADE_MS,
@@ -669,7 +682,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
 
 /* ===== practice-ui.js ===== */
-/* global mgraphics, outlet, Date */
+/* global mgraphics, outlet, Date, Task */
 
 /*
  * YL 练琴 浮窗 UI（Max v8ui / mgraphics，PRD2 M2）。
@@ -692,7 +705,7 @@ mgraphics.relative_coords = 0;
 // ---------------------------------------------------------------- 常量与颜色
 
 var UI_TOP_H = 48;              // 顶栏 44–52 逻辑像素
-var UI_FONT = 'PingFang SC';
+var UI_FONT = typeof max !== 'undefined' && /^win/i.test(max.os) ? 'Microsoft YaHei' : 'PingFang SC';
 var UI_COMPACT_W = 900;         // 窄窗：预览移入设置、伴弹缩写为「伴弹」
 var UI_SCROLL_STEP = 112;       // 设置页滚动步长（像素）
 var UI_HELLO_GAP_MS = 250;      // 停绘超过该时长（< 核心 280ms 帧租约）后重新报到
@@ -700,7 +713,6 @@ var UI_FEEDBACK_GAP_MS = 400;   // 相邻快照到达/采样间隔超过该值�
 var UI_DIAG_MAX_LINES = 60;
 var UI_TRACK_ROW_H = 38;
 var UI_CHIP_H = 28;
-var UI_HIT_MIN = 28;
 var UI_MARGIN = 12;
 
 function uiRgb(hex, a) {
@@ -714,8 +726,8 @@ function uiRgb(hex, a) {
 
 var C = {
   bg: uiRgb(0x1B1F24),            // 底板
-  topbar: uiRgb(0x14191E),
-  waterfall: uiRgb(0x20252B),     // 瀑布
+  topbar: uiRgb(0x10151B),
+  waterfall: uiRgb(0x151B23),     // 瀑布
   passed: uiRgb(0x101823),        // 经过区
   panel: uiRgb(0x151B22),         // 设置浮层
   border: uiRgb(0x323C47),
@@ -725,7 +737,7 @@ var C = {
   left: uiRgb(0x5AB0FF),          // 左手
   right: uiRgb(0xF0A35A),         // 右手
   unsplit: uiRgb(0xAAB3BF),       // 未分手
-  whiteKey: uiRgb(0xD3D9E0),
+  whiteKey: uiRgb(0xE5E9E9),
   blackKey: uiRgb(0x252A30),
   live: uiRgb(0x91D6BC),          // 实按薄荷
   hit: uiRgb(0x46FFCA),           // 准时
@@ -738,24 +750,14 @@ var C = {
   muted: uiRgb(0x9DAAB8),
   dim: uiRgb(0x6B7886),
   dark: uiRgb(0x11161C),
-  btn: uiRgb(0x252D37),
+  btn: uiRgb(0x27313D),
   btnBorder: uiRgb(0x3D4957),
-  btnText: uiRgb(0xDCE4EC),
-  btnOn: uiRgb(0x2E5A7D),
-  btnOnBorder: uiRgb(0x67B7FF),
-  demoOn: uiRgb(0x1F4A40),
-  demoOnBorder: uiRgb(0x46FFCA),
-  demoText: uiRgb(0xB9FFEA),
-  accompOn: uiRgb(0x4A3A24),
-  accompOnBorder: uiRgb(0xF0A35A),
-  danger: uiRgb(0x5A2626),
-  dangerBorder: uiRgb(0xD96B6B),
-  dangerText: uiRgb(0xFFE3E3),
-  disabledBg: uiRgb(0x1B2026),
-  disabledBorder: uiRgb(0x2A323B),
-  disabledText: uiRgb(0x5E6A76),
-  primary: uiRgb(0x26425C),
-  primaryBorder: uiRgb(0x67B7FF),
+  btnText: uiRgb(0xCCD6DF),
+  btnOn: uiRgb(0x22443F),
+  btnOnBorder: uiRgb(0x78E4C1),
+  dangerText: uiRgb(0xFF988E),
+  disabledText: uiRgb(0x697787),
+  primary: uiRgb(0x88EAC8),
   selectedBg: uiRgb(0x23384D),
   warn: uiRgb(0xF0A35A)
 };
@@ -924,11 +926,20 @@ function uiWrapLines(s, size, maxW, maxLines) {
   return lines;
 }
 
-function uiRoundFill(x, y, w, h, color) {
-  if (!(w > 0) || !(h > 0)) return;
-  if (w < 4 || h < 4) { fillRect(x, y, w, h, color); return; }
-  fillRect(x + 1, y, w - 2, h, color);
-  fillRect(x, y + 1, w, h - 2, color);
+function uiRoundFill(x, y, w, h, color, radius) {
+  if (!(w > 0 && h > 0)) return;
+  var d = Math.min(w, h, 2 * (radius || 8));
+  if (typeof mgraphics.rectangle_rounded === 'function') {
+    mgraphics.set_source_rgba(color[0], color[1], color[2], color[3]);
+    mgraphics.rectangle_rounded(x, y, w, h, d, d);
+    mgraphics.fill();
+  } else {
+    fillRect(x, y, w, h, color);
+  }
+}
+
+function uiAddRound(cmds, x, y, w, h, c, radius) {
+  cmds.push({ t: 'round', x: x, y: y, w: w, h: h, c: c, radius: radius });
 }
 
 // ---- 渐变（可选原生路径 + 纯矩形条带回退） ----
@@ -1296,6 +1307,7 @@ function uiNormalizeSnap(raw, now) {
     accompanyOn: uiTruthy(raw.accompanyOn),
     feedbackOn: raw.feedbackOn === undefined ? true : uiTruthy(raw.feedbackOn),
     previewBeats: preview,
+    keyboardSize: vmKeyboardRange(Number(raw.keyboardSize)).keyboardSize,
     displayMode: raw.displayMode === 'notes' ? 'notes' : 'hands',
     hitMs: hitMs,
     earlyLateMs: earlyLateMs,
@@ -1335,8 +1347,8 @@ function uiSustainMap(list) {
   return map;
 }
 
-function uiPushTrail(sus, endedAt) {
-  // 同 key 的旧余光被替换；按结束时间只保留最近 49 条（键数上限）。
+function uiPushTrail(sus, endedAt, limit) {
+  // 同 key 的旧余光被替换，最多保留当前键盘的键数。
   for (var i = uiTrails.length - 1; i >= 0; i--) {
     if (uiTrails[i].key === sus.key) uiTrails.splice(i, 1);
   }
@@ -1344,9 +1356,9 @@ function uiPushTrail(sus, endedAt) {
     key: sus.key, targetId: sus.targetId, pitch: sus.pitch, role: sus.role,
     onsetBeat: sus.onsetBeat, endBeat: sus.endBeat, endedAt: endedAt
   });
-  if (uiTrails.length > 49) {
+  if (uiTrails.length > limit) {
     uiTrails.sort(function (a, b) { return a.endedAt - b.endedAt; });
-    uiTrails = uiTrails.slice(uiTrails.length - 49);
+    uiTrails = uiTrails.slice(uiTrails.length - limit);
   }
 }
 
@@ -1401,7 +1413,7 @@ function uiIngestFeedback(next, now) {
     for (var key in uiActiveSustains) {
       if (!Object.prototype.hasOwnProperty.call(uiActiveSustains, key)) continue;
       if (!newMap[key]) {
-        uiPushTrail(uiActiveSustains[key], isFinite(tNow) ? tNow : now);
+        uiPushTrail(uiActiveSustains[key], isFinite(tNow) ? tNow : now, next.keyboardSize);
       }
     }
   }
@@ -1483,6 +1495,13 @@ function uiSendHello(resetFeedback) {
   uiEmit(['uiHello']);
 }
 
+// 核心闲置后只敲门。隐藏窗口不应在未 paint 时恢复数据流。
+var uiWakeRequested = false;
+function ylwake() {
+  uiWakeRequested = true;
+  uiRequestRedraw();
+}
+
 function uiRequestRedraw() {
   mgraphics.redraw();
 }
@@ -1516,6 +1535,7 @@ function ylsnap(json) {
   if (snapshotGapStale) uiResetFeedback();
   uiLastSnapWallAt = now;
   uiLastSnapT = next.t;
+  if (snap && snap.keyboardSize !== next.keyboardSize) uiResetFeedback();
   snap = next;
   uiIngestFeedback(next, now);
   if (next.tracks) uiMaybeUpdateTracksFromSnap(next.tracks);
@@ -1620,29 +1640,52 @@ function uiAddText(cmds, s, x, baseline, size, c) {
 function uiExecCmds(cmds) {
   for (var i = 0; i < cmds.length; i++) {
     var cmd = cmds[i];
-    if (cmd.t === 'rect') fillRect(cmd.x, cmd.y, cmd.w, cmd.h, cmd.c);
+    if (cmd.t === 'round') uiRoundFill(cmd.x, cmd.y, cmd.w, cmd.h, cmd.c, cmd.radius);
+    else if (cmd.t === 'icon') uiIcon(cmd);
+    else if (cmd.t === 'rect') fillRect(cmd.x, cmd.y, cmd.w, cmd.h, cmd.c);
     else if (cmd.t === 'stroke') strokeRect(cmd.x, cmd.y, cmd.w, cmd.h, cmd.c, cmd.lw);
     else if (cmd.t === 'text') textAt(cmd.s, cmd.x, cmd.y, cmd.size, cmd.c);
   }
 }
 
-function uiBtnColors(kind) {
-  if (kind === 'on') return { fill: C.btnOn, border: C.btnOnBorder, text: C.text };
-  if (kind === 'demoOn') return { fill: C.demoOn, border: C.demoOnBorder, text: C.demoText };
-  if (kind === 'accompOn') return { fill: C.accompOn, border: C.accompOnBorder, text: C.text };
-  if (kind === 'danger') return { fill: C.danger, border: C.dangerBorder, text: C.dangerText };
-  if (kind === 'primary') return { fill: C.primary, border: C.primaryBorder, text: C.text };
-  if (kind === 'disabled') return { fill: C.disabledBg, border: C.disabledBorder, text: C.disabledText };
-  return { fill: C.btn, border: C.btnBorder, text: C.btnText };
+// 图标与底色都随布局缓存回放，不能在计算布局时直接画到画布。
+function uiIcon(cmd) {
+  var x = cmd.x, y = cmd.y, c = cmd.c;
+  if (cmd.name === 'play') {
+    if (!uiHasPath()) { fillRect(x - 3, y - 4, 7, 8, c); return; }
+    mgraphics.set_source_rgba(c[0], c[1], c[2], 1);
+    mgraphics.move_to(x - 4, y - 6);
+    mgraphics.line_to(x + 6, y);
+    mgraphics.line_to(x - 4, y + 6);
+    mgraphics.fill();
+  } else if (cmd.name === 'stop') {
+    uiRoundFill(x - 5, y - 5, 10, 10, c, 2);
+  } else if (cmd.name === 'sliders') {
+    for (var i = -1; i <= 1; i++) {
+      fillRect(x - 7, y + i * 5 - 0.75, 14, 1.5, c);
+      uiRoundFill(x + (i ? -5 : 1), y + i * 5 - 2.5, 5, 5, c, 3);
+    }
+  } else if (cmd.name === 'keys') {
+    for (var j = -2; j <= 2; j++) {
+      var h = [8, 16, 24, 12, 18][j + 2];
+      uiRoundFill(x + j * 5 - 1.5, y - h / 2, 3, h, c, 2);
+    }
+  }
 }
 
-function uiDrawButton(cmds, x, y, w, h, label, kind, font) {
-  var st = uiBtnColors(kind);
-  uiRoundFill(x, y, w, h, st.fill);
-  uiAddStroke(cmds, x + 0.5, y + 0.5, w - 1, h - 1, st.border, 1);
+function uiDrawButton(cmds, x, y, w, h, label, kind, font, icon) {
   var fs = font || 13;
-  var tw = uiTextW(label, fs);
-  uiAddText(cmds, label, x + (w - tw) / 2, y + h / 2 + fs * 0.35, fs, st.text);
+  var fg = C.btnText, bg = null;
+  if (kind === 'primary' || kind === 'demoOn') { bg = C.primary; fg = C.dark; }
+  else if (kind === 'on') { bg = C.btnOn; fg = C.primary; }
+  else if (kind === 'accompOn') { bg = C.right; fg = C.dark; }
+  else if (kind === 'danger') fg = C.dangerText;
+  else if (kind === 'disabled') fg = C.disabledText;
+  else if (kind === 'normal') bg = C.btn;
+  if (bg) uiAddRound(cmds, x, y, w, h, bg, h / 2);
+  var tx = x + (w - uiTextW(label, fs) - (icon ? 22 : 0)) / 2;
+  if (icon) cmds.push({ t: 'icon', x: tx + 7, y: y + h / 2, name: icon, c: fg });
+  uiAddText(cmds, label, tx + (icon ? 22 : 0), y + h / 2 + fs * 0.35, fs, fg);
 }
 
 function uiNextPreview(cur) {
@@ -1651,138 +1694,53 @@ function uiNextPreview(cur) {
   return 4;
 }
 
-// 顶栏：弹奏轨短名、双手/左手/右手、示范、伴弹（双手禁用）、预览（宽时）、设置、急停
+// 手势热区与绘制共用一份几何。首次选轨时不重复显示通向同一页面的设置入口。
 function uiLayoutTopbar(L, W, s) {
   var cmds = L.topCmds;
-  var topH = UI_TOP_H;
-  uiAddRect(cmds, 0, 0, W, topH, C.topbar);
-  uiAddRect(cmds, 0, topH - 1, W, 1, C.border);
-
-  var padX = 12, gap = 8, btnH = 32, btnY = 8, font = 13;
-  var compact = W < UI_COMPACT_W;
-
-  function bw(label) {
-    return Math.max(UI_HIT_MIN, Math.ceil(uiTextW(label, font)) + 28);
+  uiAddRect(cmds, 0, 0, W, UI_TOP_H, C.topbar);
+  uiAddRect(cmds, 0, UI_TOP_H - 1, W, 1, C.border);
+  var compact = W < UI_COMPACT_W, narrow = W < 640;
+  var pad = narrow ? 4 : 16, gap = narrow ? 2 : 10;
+  var right = W - pad;
+  function control(x, w, label, kind, action, a, b, icon) {
+    var active = kind === 'on' || kind === 'demoOn' || kind === 'accompOn';
+    var r = { x:x, y:8, w:w, h:32, label:label, kind:kind, active:active,
+      enabled:true, action:action, a:a, b:b };
+    uiDrawButton(cmds, x, 8, w, 32, label, kind, 13, narrow ? null : icon);
+    L.topbarButtons.push(r);
+    L.hits.push(r);
   }
-
-  // 右侧组（预览、设置、急停）
-  var right = [];
-  if (!compact) {
-    right.push({ label: s.previewBeats + ' 拍', kind: 'normal', action: 'set', a: 'previewBeats', b: uiNextPreview(s.previewBeats) });
+  function end(w, label, kind, action, a, b, icon) {
+    right -= w;
+    control(right, w, label, kind, action, a, b, icon);
+    right -= gap;
   }
-  right.push({ label: '设置', kind: settingsOpen ? 'on' : 'normal', action: 'settingsToggle' });
-  right.push({ label: '急停', kind: 'danger', action: 'panic' });
-  var rightTotal = 0;
-  for (var ri = 0; ri < right.length; ri++) {
-    right[ri].w = bw(right[ri].label);
-    rightTotal += right[ri].w + (ri > 0 ? gap : 0);
+  end(narrow ? 40 : 72, '急停', 'danger', 'panic', null, null, 'stop');
+  var empty = s.status.code === 'no_tracks' && !s.demoOn && !s.accompanyOn;
+  if (!empty || !uiStatusModel(s).button || settingsOpen) {
+    end(narrow ? 40 : 76, '设置', settingsOpen ? 'on' : 'plain', 'settingsToggle', null, null, 'sliders');
   }
-  var rx = W - padX;
-  for (var rj = right.length - 1; rj >= 0; rj--) {
-    rx -= right[rj].w;
-    right[rj].x = rx;
-    if (rj > 0) rx -= gap;
-  }
-
-  // 左侧组：手部三选一 + 示范 + 伴弹
-  var hand = [
-    { mode: 'both', label: '双手' },
-    { mode: 'leftOnly', label: '左手' },
-    { mode: 'rightOnly', label: '右手' }
-  ];
-  var handTotal = 0;
-  for (var hi = 0; hi < hand.length; hi++) {
-    hand[hi].w = Math.max(40, Math.ceil(uiTextW(hand[hi].label, font)) + 24);
-    handTotal += hand[hi].w + (hi > 0 ? 2 : 0);
-  }
-  var demoW = bw('示范');
-  var accEnabled = s.handMode !== 'both';
-  var accLabel = compact ? '伴弹'
-    : (s.handMode === 'leftOnly' ? '右手伴弹' : (s.handMode === 'rightOnly' ? '左手伴弹' : '伴弹'));
-  var accW = bw(accLabel);
-  var leftGap = 8;
-  var nameGap = 8;
-  var groupGap = 8;
-  var leftWithoutName = handTotal + leftGap + demoW + leftGap + accW;
-
-  // 窄窗先缩轨名；仍放不下时再压缩间距/内边距；保证手部/示范/急停始终一次点击可达。
-  var availForName = W - 2 * padX - leftWithoutName - rightTotal - groupGap - nameGap;
-  if (availForName < 24) {
-    // 极窄兜底：进一步收紧间距与按钮内边距，确保按钮不越界。
-    padX = 6; gap = 4; leftGap = 4; nameGap = 4; groupGap = 4;
-    for (var h2 = 0; h2 < hand.length; h2++) hand[h2].w = Math.max(UI_HIT_MIN, Math.ceil(uiTextW(hand[h2].label, font)) + 12);
-    handTotal = 0;
-    for (var h3 = 0; h3 < hand.length; h3++) handTotal += hand[h3].w + (h3 > 0 ? 2 : 0);
-    demoW = Math.max(UI_HIT_MIN, Math.ceil(uiTextW('示范', font)) + 12);
-    accW = Math.max(UI_HIT_MIN, Math.ceil(uiTextW(accLabel, font)) + 12);
-    rightTotal = 0;
-    for (var r2 = 0; r2 < right.length; r2++) {
-      right[r2].w = Math.max(UI_HIT_MIN, Math.ceil(uiTextW(right[r2].label, font)) + 12);
-      rightTotal += right[r2].w + (r2 > 0 ? gap : 0);
+  if (!compact && !empty && !settingsOpen) end(64, s.previewBeats + ' 拍', 'plain', 'set', 'previewBeats', uiNextPreview(s.previewBeats));
+  var start = right;
+  if (!empty && W >= 300) {
+    var handW = narrow ? 36 : 56, demoW = narrow ? 42 : 84;
+    var accW = s.handMode === 'both' ? 0 : (narrow ? 42 : compact ? 56 : 92);
+    var total = handW * 3 + gap + demoW + (accW ? gap + accW : 0);
+    start = Math.min(right - total, Math.round((W - total) / 2));
+    uiAddRound(cmds, start, 7, handW * 3, 34, C.bg, 17);
+    var modes = ['both', 'leftOnly', 'rightOnly'];
+    for (var i = 0; i < modes.length; i++) {
+      control(start + i * handW, handW, ['双手', '左手', '右手'][i],
+        s.handMode === modes[i] ? 'on' : 'plain', 'set', 'handMode', modes[i]);
     }
-    rx = W - padX;
-    for (var r3 = right.length - 1; r3 >= 0; r3--) {
-      rx -= right[r3].w;
-      right[r3].x = rx;
-      if (r3 > 0) rx -= gap;
-    }
-    leftWithoutName = handTotal + leftGap + demoW + leftGap + accW;
-    availForName = W - 2 * padX - leftWithoutName - rightTotal - groupGap - nameGap;
+    var dx = start + handW * 3 + gap;
+    control(dx, demoW, '示范', s.demoOn ? 'demoOn' : 'normal', 'set', 'demoOn', s.demoOn ? 0 : 1, s.demoOn ? 'stop' : 'play');
+    if (accW) control(dx + demoW + gap, accW, compact ? '伴弹' : s.handMode === 'leftOnly' ? '右手伴弹' : '左手伴弹',
+      s.accompanyOn ? 'accompOn' : 'normal', 'set', 'accompanyOn', s.accompanyOn ? 0 : 1);
   }
-  var nameW = 0;
-  var name = s.playingTrackName || '—';
-  var nameNatural = Math.max(24, Math.min(180, Math.ceil(uiTextW(name, font))));
-  if (availForName >= 24) nameW = Math.min(nameNatural, Math.floor(availForName));
-  else nameW = 0;
-
-  var lx = padX;
-  if (nameW >= 24) {
-    var label = uiFitText(name, font, nameW);
-    uiAddText(cmds, label, padX, btnY + btnH / 2 + font * 0.35, font, C.text);
-    var nameHitW = nameW; // 无动作，仅记录名字区域不参与点击
-    lx = padX + nameHitW + nameGap;
-  }
-
-  function pushHit(hit, btnInfo) {
-    L.topbarButtons.push(btnInfo);
-    if (hit) L.hits.push(hit);
-  }
-
-  // 手部三选一：当前项高亮，直接点击切换
-  for (var si = 0; si < hand.length; si++) {
-    var item = hand[si];
-    var active = s.handMode === item.mode;
-    var kind = active ? 'on' : 'normal';
-    uiDrawButton(cmds, lx, btnY, item.w, btnH, item.label, kind, font);
-    pushHit({
-      x: lx, y: btnY, w: item.w, h: btnH, action: 'set', a: 'handMode', b: item.mode, label: item.label
-    }, { label: item.label, kind: active ? 'on' : 'normal', active: active, enabled: true, x: lx, y: btnY, w: item.w, h: btnH });
-    lx += item.w + (si < hand.length - 1 ? 2 : 0);
-  }
-  lx += leftGap;
-
-  // 示范开关：按下态表达开
-  uiDrawButton(cmds, lx, btnY, demoW, btnH, '示范', s.demoOn ? 'demoOn' : 'normal', font);
-  pushHit({
-    x: lx, y: btnY, w: demoW, h: btnH, action: 'set', a: 'demoOn', b: s.demoOn ? 0 : 1, label: '示范'
-  }, { label: '示范', kind: s.demoOn ? 'demoOn' : 'normal', active: s.demoOn, enabled: true, x: lx, y: btnY, w: demoW, h: btnH });
-  lx += demoW + leftGap;
-
-  // 伴弹：双手模式禁用（无热区）
-  uiDrawButton(cmds, lx, btnY, accW, btnH, accLabel, accEnabled ? (s.accompanyOn ? 'accompOn' : 'normal') : 'disabled', font);
-  pushHit(accEnabled ? {
-    x: lx, y: btnY, w: accW, h: btnH, action: 'set', a: 'accompanyOn', b: s.accompanyOn ? 0 : 1, label: accLabel
-  } : null, { label: accLabel, kind: accEnabled ? (s.accompanyOn ? 'accompOn' : 'normal') : 'disabled', active: accEnabled && s.accompanyOn, enabled: accEnabled, x: lx, y: btnY, w: accW, h: btnH });
-
-  // 右侧按钮
-  for (var k = 0; k < right.length; k++) {
-    var rb = right[k];
-    uiDrawButton(cmds, rb.x, btnY, rb.w, btnH, rb.label, rb.kind, font);
-    var hit = {
-      x: rb.x, y: btnY, w: rb.w, h: btnH, action: rb.action, label: rb.label
-    };
-    if (rb.action === 'set') { hit.a = rb.a; hit.b = rb.b; }
-    pushHit(hit, { label: rb.label, kind: rb.kind, active: rb.kind !== 'normal' && rb.action !== 'panic', enabled: true, x: rb.x, y: btnY, w: rb.w, h: btnH });
+  if (start > pad + 68) {
+    cmds.push({ t:'icon', name:'keys', x:pad + 12, y:24, c:C.primary });
+    uiAddText(cmds, uiFitText(s.playingTrackName || '练琴', 14, start - pad - 44), pad + 36, 29, 14, C.text);
   }
 }
 
@@ -1862,11 +1820,17 @@ function uiLayoutStatus(L, W, H, s) {
   if (!model) return;
   L.statusView = model;
   var content = L.content;
-  var kbH = Math.round(uiClamp(content.h * 0.14, 68, 112));
+  var kbH = vmKeyboardHeight(content.h);
   var wfH = Math.max(1, content.h - kbH);
   var cx = W / 2;
   var cy = content.y + wfH * 0.5;
   var cmds = L.overlayCmds;
+  var welcome = s.status.code === 'no_tracks' && model.button && H >= 380 && W >= 340;
+  if (welcome) {
+    uiAddRound(cmds, cx - 158, cy - 90, 316, 174, C.topbar, 22);
+    cmds.push({ t: 'icon', name: 'keys', x: cx, y: cy - 56, c: C.primary });
+    textCenteredInto(cmds, '从编曲视图选择一条 MIDI 轨', cx, cy - 14, 14, C.btnText);
+  }
   if (model.message) {
     textCenteredInto(cmds, model.message, cx, cy - 14, 16, C.text);
   }
@@ -1875,7 +1839,7 @@ function uiLayoutStatus(L, W, H, s) {
     var bwid = Math.max(132, Math.ceil(uiTextW(model.button.label, fs)) + 44);
     var bh = 40;
     var bx = Math.round(cx - bwid / 2);
-    var by = Math.round(model.message ? cy + 2 : cy - bh / 2);
+    var by = Math.round(welcome ? cy + 10 : model.message ? cy + 2 : cy - bh / 2);
     uiDrawButton(cmds, bx, by, bwid, bh, model.button.label, 'primary', fs);
     L.hits.push({
       x: bx, y: by, w: bwid, h: bh, action: 'statusBtn', a: model.button.act, label: model.button.label
@@ -1951,24 +1915,7 @@ function uiJsonLine(v) {
 
 function uiLayoutSettings(L, W, H, s) {
   var content = L.content;
-  var overlay = { x: UI_MARGIN, y: content.y + 8, w: W - 2 * UI_MARGIN, h: content.h - 16 };
-  if (overlay.w < 220 || overlay.h < 140) return;
-  var cmds = L.overlayCmds;
-  uiAddRect(cmds, overlay.x, overlay.y, overlay.w, overlay.h, uiWithAlpha(C.panel, 0.985));
-  uiAddStroke(cmds, overlay.x + 0.5, overlay.y + 0.5, overlay.w - 1, overlay.h - 1, C.border, 1);
-
-  // 标题与完成/取消（完成提交整组角色，取消保留原配置）
-  uiAddText(cmds, '设置', overlay.x + 16, overlay.y + 29, 16, C.text);
-  var hFont = 13, hBtnH = 30, hBtnY = overlay.y + 10;
-  var doneW = Math.max(56, Math.ceil(uiTextW('完成', hFont)) + 26);
-  var cancelW = Math.max(56, Math.ceil(uiTextW('取消', hFont)) + 26);
-  var doneX = overlay.x + overlay.w - 14 - doneW;
-  var cancelX = doneX - 8 - cancelW;
-  uiDrawButton(cmds, cancelX, hBtnY, cancelW, hBtnH, '取消', 'normal', hFont);
-  uiDrawButton(cmds, doneX, hBtnY, doneW, hBtnH, '完成', 'primary', hFont);
-  L.hits.push({ x: cancelX, y: hBtnY, w: cancelW, h: hBtnH, action: 'cancelSettings', label: '取消' });
-  L.hits.push({ x: doneX, y: hBtnY, w: doneW, h: hBtnH, action: 'applyRoles', label: '完成' });
-
+  var width = Math.min(640, W - 2 * UI_MARGIN);
   var tracks = uiCurrentTracks();
   var selectedTrack = null;
   if (settingsSelected) {
@@ -1976,26 +1923,6 @@ function uiLayoutSettings(L, W, H, s) {
       if (tracks[st].key === settingsSelected) { selectedTrack = tracks[st]; break; }
     }
   }
-
-  var bx = overlay.x + 14;
-  var by0 = overlay.y + 52;
-  var scrollColW = 40;
-  var bw = overlay.w - 28 - scrollColW;
-  var detailH = selectedTrack ? 58 : 0;
-  if (selectedTrack) {
-    uiAddRect(cmds, bx, by0, bw, 54, uiWithAlpha(C.selectedBg, 0.55));
-    uiAddStroke(cmds, bx + 0.5, by0 + 0.5, bw - 1, 53, C.btnOnBorder, 1);
-    var detail = selectedTrack.name + '　轨序 ' + (selectedTrack.index + 1);
-    var dLines = uiWrapLines(detail, 12, bw - 16, 3);
-    for (var dl = 0; dl < dLines.length; dl++) {
-      uiAddText(cmds, dLines[dl], bx + 8, by0 + 17 + dl * 16, 12, C.text);
-    }
-  }
-  var vx = bx;
-  var vy = by0 + detailH;
-  var vw = bw;
-  var vh = overlay.h - (52 + detailH) - 14;
-  if (vh < 40) vh = 40;
 
   // ---- 第一遍：计算各行的相对位置与总高（不绘制） ----
   var rows = [];
@@ -2020,6 +1947,7 @@ function uiLayoutSettings(L, W, H, s) {
     }
   }
   row({ type: 'gap' }, 10);
+  row({ type: 'keyboard' }, 36);
   row({ type: 'display' }, 36);
   row({ type: 'preview' }, 36);
   row({ type: 'feedback' }, 36);
@@ -2038,7 +1966,47 @@ function uiLayoutSettings(L, W, H, s) {
   row({ type: 'gap' }, 14);
 
   var totalH = yCur;
+  var detailH = selectedTrack ? 58 : 0;
+  var height = Math.min(content.h - 16, 52 + detailH + totalH + 14);
+  var overlay = { x: Math.floor((W - width) / 2), y: content.y + Math.floor((content.h - height) / 2), w: width, h: height };
+  if (overlay.w < 220 || overlay.h < 140) return;
+  var cmds = L.overlayCmds;
+  uiAddRound(cmds, overlay.x, overlay.y, overlay.w, overlay.h, C.panel, 16);
+  uiAddRect(cmds, overlay.x + 16, overlay.y + 48, overlay.w - 32, 1, C.border);
+
+  // 标题与完成/取消（完成提交整组角色，取消保留原配置）
+  uiAddText(cmds, '设置', overlay.x + 16, overlay.y + 29, 16, C.text);
+  var hFont = 13, hBtnH = 30, hBtnY = overlay.y + 10;
+  var doneW = Math.max(56, Math.ceil(uiTextW('完成', hFont)) + 26);
+  var cancelW = Math.max(56, Math.ceil(uiTextW('取消', hFont)) + 26);
+  var doneX = overlay.x + overlay.w - 14 - doneW;
+  var cancelX = doneX - 8 - cancelW;
+  uiDrawButton(cmds, cancelX, hBtnY, cancelW, hBtnH, '取消', 'plain', hFont);
+  uiDrawButton(cmds, doneX, hBtnY, doneW, hBtnH, '完成', 'primary', hFont);
+  L.hits.push({ x: cancelX, y: hBtnY, w: cancelW, h: hBtnH, action: 'cancelSettings', label: '取消' });
+  L.hits.push({ x: doneX, y: hBtnY, w: doneW, h: hBtnH, action: 'applyRoles', label: '完成' });
+
+  var bx = overlay.x + 14;
+  var by0 = overlay.y + 52;
+  var bw = overlay.w - 28;
+  if (selectedTrack) {
+    uiAddRect(cmds, bx, by0, bw, 54, uiWithAlpha(C.selectedBg, 0.55));
+    uiAddStroke(cmds, bx + 0.5, by0 + 0.5, bw - 1, 53, C.btnOnBorder, 1);
+    var detail = selectedTrack.name + '　轨序 ' + (selectedTrack.index + 1);
+    var dLines = uiWrapLines(detail, 12, bw - 16, 3);
+    for (var dl = 0; dl < dLines.length; dl++) {
+      uiAddText(cmds, dLines[dl], bx + 8, by0 + 17 + dl * 16, 12, C.text);
+    }
+  }
+  var vx = bx;
+  var vy = by0 + detailH;
+  var vw = bw;
+  var vh = overlay.h - (52 + detailH) - 14;
+  if (vh < 40) vh = 40;
+
   settingsScrollMax = Math.max(0, totalH - vh);
+  if (settingsScrollMax > 0) vw -= 40;
+  var optionsX = vx + vw - 204;
   var scroll = uiClamp(settingsScroll, 0, settingsScrollMax);
   if (scroll !== settingsScroll) settingsScroll = scroll;
 
@@ -2049,7 +2017,7 @@ function uiLayoutSettings(L, W, H, s) {
 
   // ---- 第二遍：只绘制完整落在视口内的行；热区同样只加可见行 ----
   function chip(cmds2, x, y, w, label, active, enabled, action, a, b, labelForHit) {
-    var kind = !enabled ? 'disabled' : (active ? 'on' : 'normal');
+    var kind = !enabled ? 'disabled' : (active ? 'on' : 'plain');
     uiDrawButton(cmds2, x, y, w, UI_CHIP_H, label, kind, 12);
     if (enabled) {
       L.hits.push({ x: x, y: y, w: w, h: UI_CHIP_H, action: action, a: a, b: b, label: labelForHit || label });
@@ -2066,8 +2034,8 @@ function uiLayoutSettings(L, W, H, s) {
       uiAddText(cmds, rw.text, vx, sy + 15, 11, C.muted);
     } else if (rw.type === 'empty') {
       uiAddText(cmds, rw.text, vx, sy + 19, 12, C.muted);
-    } else if (rw.type === 'gap') {
-      // 仅占位
+    } else if (rw.type === 'gap' && r < rows.length - 1) {
+      uiAddRect(cmds, vx, sy + 4, vw, 1, C.border);
     } else if (rw.type === 'track') {
       var tr = rw.track;
       var roleValues = ['none', 'left', 'right', 'unsplit'];
@@ -2096,33 +2064,42 @@ function uiLayoutSettings(L, W, H, s) {
       var chipsX = vx + vw - chipsW;
       if (tagW > 0) {
         var tagColor = tr.isPlayingTrack ? C.early : C.warn;
-        textRight(tag, chipsX - 6, sy + 23, 11, tagColor);
+        uiAddText(cmds, tag, vx + vw - uiTextW(tag, 11) - (tr.isPlayingTrack || tr.missing ? 8 : chipsW + 6), sy + 23, 11, tagColor);
       }
-      var chipEnabled = !tr.isPlayingTrack && !tr.missing;
+      if (tr.isPlayingTrack || tr.missing) continue;
       var draftRole = Object.prototype.hasOwnProperty.call(settingsDraft, tr.key) ? settingsDraft[tr.key] : uiTrackBaseRole(tr);
       var cx0 = chipsX;
       for (var c1 = 0; c1 < roleValues.length; c1++) {
-        chip(cmds, cx0, sy + 5, chipWs[c1], roleLabels[c1], draftRole === roleValues[c1], chipEnabled,
+        chip(cmds, cx0, sy + 5, chipWs[c1], roleLabels[c1], draftRole === roleValues[c1], true,
           'roleSelect', tr.key, roleValues[c1], roleLabels[c1]);
         cx0 += chipWs[c1] + 4;
       }
+    } else if (rw.type === 'keyboard') {
+      var range = vmKeyboardRange(s.keyboardSize);
+      uiAddText(cmds, '键盘', vx, sy + 23, 13, C.muted);
+      uiAddText(cmds, vmNoteName(range.lowKey) + ' – ' + vmNoteName(range.highKey), vx + 48, sy + 23, 12, C.muted);
+      var sizes = [49, 61, 88];
+      for (var n = 0; n < sizes.length; n++) {
+        chip(cmds, optionsX + n * 68, sy + 4, 64, sizes[n] + ' 键', s.keyboardSize === sizes[n],
+          true, 'set', 'keyboardSize', sizes[n]);
+      }
     } else if (rw.type === 'display') {
       uiAddText(cmds, '显示', vx, sy + 23, 13, C.muted);
-      var dx = vx + 110;
+      var dx = optionsX;
       chip(cmds, dx, sy + 4, 64, '左右手', s.displayMode === 'hands', true, 'set', 'displayMode', 'hands');
       chip(cmds, dx + 68, sy + 4, 56, '音名', s.displayMode === 'notes', true, 'set', 'displayMode', 'notes');
     } else if (rw.type === 'preview') {
       uiAddText(cmds, '预览', vx, sy + 23, 13, C.muted);
       var pxs = [4, 8, 16];
-      var px = vx + 110;
+      var px = optionsX;
       for (var p0 = 0; p0 < pxs.length; p0++) {
         chip(cmds, px, sy + 4, 56, pxs[p0] + ' 拍', s.previewBeats === pxs[p0], true, 'set', 'previewBeats', pxs[p0]);
         px += 60;
       }
     } else if (rw.type === 'feedback') {
       uiAddText(cmds, '反馈', vx, sy + 23, 13, C.muted);
-      chip(cmds, vx + 110, sy + 4, 52, '开', s.feedbackOn, true, 'set', 'feedbackOn', 1);
-      chip(cmds, vx + 166, sy + 4, 52, '关', !s.feedbackOn, true, 'set', 'feedbackOn', 0);
+      chip(cmds, optionsX, sy + 4, 52, '开', s.feedbackOn, true, 'set', 'feedbackOn', 1);
+      chip(cmds, optionsX + 56, sy + 4, 52, '关', !s.feedbackOn, true, 'set', 'feedbackOn', 0);
     } else if (rw.type === 'calibr' || rw.type === 'hit' || rw.type === 'earlyLate') {
       var label2 = rw.type === 'calibr' ? '校准' : (rw.type === 'hit' ? '命中' : '早晚');
       var cur = rw.type === 'calibr' ? s.calibrationMs : (rw.type === 'hit' ? s.hitMs : s.earlyLateMs);
@@ -2137,7 +2114,7 @@ function uiLayoutSettings(L, W, H, s) {
       if (plus < cur) plus = cur;
       if (minus > cur) minus = cur;
       uiAddText(cmds, label2, vx, sy + 24, 13, C.muted);
-      var bx0 = vx + 110, by0c = sy + 5, bs = 28;
+      var bx0 = optionsX, by0c = sy + 5, bs = 28;
       var minusEnabled = minus !== cur;
       var plusEnabled = plus !== cur;
       uiDrawButton(cmds, bx0, by0c, bs, bs, '−', minusEnabled ? 'normal' : 'disabled', 14);
@@ -2152,11 +2129,11 @@ function uiLayoutSettings(L, W, H, s) {
       uiDrawButton(cmds, plusX, by0c, bs, bs, '+', plusEnabled ? 'normal' : 'disabled', 14);
       if (plusEnabled) L.hits.push({ x: plusX, y: by0c, w: bs, h: bs, action: 'set', a: key2, b: plus, label: label2 + '增加' });
     } else if (rw.type === 'hint') {
-      uiAddText(cmds, rw.text, vx + 110, sy + 15, 11, C.muted);
+      uiAddText(cmds, rw.text, optionsX, sy + 15, 11, C.muted);
     } else if (rw.type === 'diag') {
       uiAddText(cmds, '诊断', vx, sy + 23, 13, C.muted);
       var dLabel = diagOpen ? '收起' : '展开';
-      chip(cmds, vx + 110, sy + 4, 64, dLabel, diagOpen, true, 'diagToggle', '', '', dLabel);
+      chip(cmds, optionsX, sy + 4, 64, dLabel, diagOpen, true, 'diagToggle', '', '', dLabel);
     } else if (rw.type === 'diagLine') {
       var lineText = uiFitText(rw.text, 11, vw - 4);
       if (lineText) uiAddText(cmds, lineText, vx, sy + 14, 11, C.muted);
@@ -2164,6 +2141,7 @@ function uiLayoutSettings(L, W, H, s) {
   }
 
   // 滚动按钮固定在右侧列（与内容区不重叠）
+  if (settingsScrollMax <= 0) return;
   var sx = bx + vw + 6;
   var upY = by0 + 2;
   var downY = upY + 34;
@@ -2196,7 +2174,7 @@ function uiLayoutSig(W, H) {
     : String(st.action || '');
   return [
     W, H, uiLocalRev,
-    s.handMode, s.demoOn ? 1 : 0, s.accompanyOn ? 1 : 0, s.previewBeats, s.displayMode,
+    s.handMode, s.demoOn ? 1 : 0, s.accompanyOn ? 1 : 0, s.previewBeats, s.keyboardSize, s.displayMode,
     s.feedbackOn ? 1 : 0, s.playingTrackName, s.hitMs, s.earlyLateMs, s.calibrationMs,
     s.hiddenUnsplit === null ? '-' : s.hiddenUnsplit,
     s.route.state, s.route.message, st.code, st.text, act,
@@ -2335,13 +2313,13 @@ function drawPractice(view, s, fb, display) {
     var v = verts[vi];
     if (v.x < x - 0.5 || v.x > x + w + 0.5) continue;
     if (v.octave) fillRect(v.x, y, 1, keyboardY - y, uiWithAlpha(C.bar, 0.62));
-    else fillRect(v.x, y, 1, keyboardY - y, uiWithAlpha(C.beat, 0.72));
+    else fillRect(v.x, y, 1, keyboardY - y, uiWithAlpha(C.beat, 0.46));
   }
   var beats = view.beats;
   for (var bi = 0; bi < beats.length; bi++) {
     var bt = beats[bi];
     if (bt.isBar) {
-      fillRect(x, Math.round(bt.y) - 1, w, 2, uiWithAlpha(C.bar, 0.92));
+      fillRect(x, Math.round(bt.y) - 1, w, 2, uiWithAlpha(C.bar, 0.58));
     } else {
       fillRect(x, Math.round(bt.y), w, 1, uiWithAlpha(C.beat, 0.9));
     }
@@ -2415,7 +2393,8 @@ function drawPractice(view, s, fb, display) {
   }
   for (ki = 0; ki < kb.whiteKeys.length; ki++) {
     var wk2 = kb.whiteKeys[ki];
-    strokeRect(wk2.x + 0.5, wk2.y + 0.5, wk2.w - 1, wk2.h - 1, C.whiteStroke, 1);
+    fillRect(wk2.x, wk2.y, 1, wk2.h, C.whiteStroke);
+    fillRect(wk2.x + 1, wk2.y + wk2.h - 4, wk2.w - 1, 4, uiWithAlpha(C.blackKey, 0.18));
   }
   for (ki = 0; ki < kb.whiteKeys.length; ki++) {
     var wkFrame = kb.whiteKeys[ki];
@@ -2428,7 +2407,9 @@ function drawPractice(view, s, fb, display) {
   }
   for (ki = 0; ki < kb.blackKeys.length; ki++) {
     var bk2 = kb.blackKeys[ki];
-    strokeRect(bk2.x + 0.5, bk2.y + 0.5, bk2.w - 1, bk2.h - 1, C.blackStroke, 1);
+    uiRoundFill(bk2.x + 2, bk2.y, bk2.w - 4, bk2.h - 5,
+      view.liveSet[bk2.pitch] ? C.live : C.dark, 3);
+    fillRect(bk2.x + 3, bk2.y + bk2.h - 5, bk2.w - 6, 1, C.blackStroke);
   }
   for (ki = 0; ki < kb.blackKeys.length; ki++) {
     var bk4 = kb.blackKeys[ki];
@@ -2437,8 +2418,11 @@ function drawPractice(view, s, fb, display) {
   }
   for (ki = 0; ki < kb.whiteKeys.length; ki++) {
     var wk3 = kb.whiteKeys[ki];
-    if (wk3.pitch % 12 === 0) {
-      textCentered(wk3.name, wk3.centerX, wk3.y + wk3.h - 7, 10, C.keyLabel);
+    if (ki === 0 || wk3.pitch % 12 === 0) {
+      var keyFont = uiClamp(Math.floor(kb.unit * 0.8), 8, 12);
+      var edge = uiTextW(wk3.name, keyFont) / 2 + 1;
+      var keyX = uiClamp(wk3.centerX, kb.x + edge, kb.x + kb.width - edge);
+      textCentered(wk3.name, keyX, wk3.y + wk3.h - Math.min(7, wk3.h * 0.12), keyFont, C.keyLabel);
     }
   }
 
@@ -2529,13 +2513,13 @@ function drawOutOfRangeHints(view) {
   var baseline = Math.max(b.y + 16, view.judgementY - 20);
   var size = 11;
   if (below) {
-    var t1 = '↓ ' + below.name + ' 低于 C2' + (below.extra > 0 ? ' +' + below.extra : '');
+    var t1 = '↓ ' + below.name + ' 低于 ' + vmNoteName(view.keyboard.lowKey) + (below.extra > 0 ? ' +' + below.extra : '');
     var w1 = uiTextW(t1, size) + 12;
     fillRect(b.x + 6, baseline - 12, w1, 16, uiWithAlpha(C.bg, 0.78));
     textAt(t1, b.x + 12, baseline, size, C.late);
   }
   if (above) {
-    var t2 = '↑ ' + above.name + ' 高于 C6' + (above.extra > 0 ? ' +' + above.extra : '');
+    var t2 = '↑ ' + above.name + ' 高于 ' + vmNoteName(view.keyboard.highKey) + (above.extra > 0 ? ' +' + above.extra : '');
     var w2 = uiTextW(t2, size) + 12;
     var x2 = b.x + b.width - 6 - w2;
     fillRect(x2, baseline - 12, w2, 16, uiWithAlpha(C.bg, 0.78));
@@ -2545,21 +2529,104 @@ function drawOutOfRangeHints(view) {
 
 // ---------------------------------------------------------------- paint
 
+// onresize 由 v8ui 盒子触发，拖动外层窗口本身不会改变盒子。
+// 在低优先级任务中同步两个视图的 rect，避免在 paint / onresize 里递归改尺寸。
+var uiHost = this;
+var uiSizeTask = null;
+var uiSizeWatching = false;
+var uiSizeError = false;
+var uiCanvasWidth = 0;
+var uiCanvasHeight = 0;
+var uiPendingSize = null;
+var uiScale = 1;
+
+function uiStopSizing() {
+  if (uiSizeWatching) uiSizeTask.cancel();
+  uiSizeWatching = false;
+  uiPendingSize = null;
+}
+
+function uiFitWindow() {
+  try {
+    var wind = uiHost.patcher.wind;
+    if (!wind || !wind.visible) { uiStopSizing(); return; }
+    var size = wind.size;
+    if (!size) return;
+    var w = Math.round(size[0]), h = Math.round(size[1]);
+    if (!(w > 0 && h > 0 && isFinite(w) && isFinite(h))) return;
+    if (uiCanvasWidth === w && uiCanvasHeight === h) {
+      uiPendingSize = null;
+      return;
+    }
+    var rect = [0, 0, w, h];
+    // 等宿主绘制确认。若组合属性未生效，分开设置两种布局一次，避免重复写入。
+    if (uiPendingSize && uiPendingSize.w === w && uiPendingSize.h === h) {
+      if (uiPendingSize.retried || uiNow() - uiPendingSize.at < 150) return;
+      uiPendingSize.retried = true;
+      uiHost.box.setboxattr('patching_rect', rect);
+      uiHost.box.setboxattr('presentation_rect', rect);
+    } else {
+      uiPendingSize = { w: w, h: h, at: uiNow(), retried: false };
+      uiHost.box.setboxattr('rect', rect);
+    }
+    uiSizeError = false;
+  } catch (err) {
+    uiStopSizing();
+    if (!uiSizeError && typeof post === 'function') post('YL 练琴窗调整尺寸失败：' + err + '\n');
+    uiSizeError = true;
+  }
+}
+
+function uiWatchSize() {
+  if (uiSizeWatching || typeof Task !== 'function' || !uiHost || !uiHost.patcher || !uiHost.box) return;
+  if (!uiSizeTask) {
+    uiSizeTask = new Task(uiFitWindow, uiHost);
+    uiSizeTask.interval = 33;
+  }
+  uiSizeWatching = true;
+  uiSizeTask.repeat();
+}
+
+function notifydeleted() {
+  uiStopSizing();
+  if (uiSizeTask && typeof uiSizeTask.freepeer === 'function') uiSizeTask.freepeer();
+  uiSizeTask = null;
+}
+
 function paint() {
   var size = mgraphics.size;
   var W = Number(size && size[0]) || 0;
   var H = Number(size && size[1]) || 0;
   if (!(W > 0 && H > 0)) return;
+  uiCanvasWidth = W;
+  uiCanvasHeight = H;
+  uiWatchSize();
+  // 超小窗口以等比逻辑坐标重排，绘图和鼠标共享同一换算，不裁切或补边。
+  uiScale = Math.min(1, W / 480, H / 340);
+  if (uiScale < 1 && mgraphics.scale && mgraphics.save && mgraphics.restore) {
+    mgraphics.save();
+    try {
+      mgraphics.scale(uiScale, uiScale);
+      uiPaintContent(W / uiScale, H / uiScale);
+    } finally {
+      mgraphics.restore();
+    }
+  } else {
+    uiScale = 1;
+    uiPaintContent(W, H);
+  }
+}
+
+function uiPaintContent(W, H) {
   var now = uiNow();
 
   // 生命周期：脚本初始化已发一次；首帧再报一次确保核心已开始监听（加载期 outlet 可能尚未生效）；
   // 停绘超过租约窗口后重新绘制视为窗口重开/返回，先清旧反馈时间线再补一次 uiHello。
-  if (uiLastPaintAt === null) {
-    uiSendHello(false);
-  } else if (now - uiLastPaintAt > UI_HELLO_GAP_MS) {
-    uiSendHello(true);
-  }
+  var first = uiLastPaintAt === null;
+  var reconnect = uiWakeRequested || (!first && now - uiLastPaintAt > UI_HELLO_GAP_MS);
   uiLastPaintAt = now;
+  uiWakeRequested = false;
+  if (first || reconnect) uiSendHello(!first);
 
   fillRect(0, 0, W, H, C.bg);
   var s = snap;
@@ -2582,10 +2649,11 @@ function paint() {
           if (Object.prototype.hasOwnProperty.call(uiOnsets, pk)) onsetList.push(uiOnsets[pk]);
         }
         var fb = fbOn
-          ? vmComputeFeedback(onsetList, uiTrails, now)
+          ? vmComputeFeedback(onsetList, uiTrails, now, s.keyboardSize)
           : { symbols: [], trails: [] };
         var view = buildPracticeView({
           x: layout.content.x, y: layout.content.y, width: layout.content.w, height: layout.content.h,
+          keyboardSize: s.keyboardSize,
           currentBeat: display.beat, previewBeats: s.previewBeats, beatsPerBar: s.beatsPerBar,
           occurrences: winData ? winData.occurrences : [],
           loopActive: winData ? winData.loopActive : false,
@@ -2603,6 +2671,9 @@ function paint() {
       uiExecCmds(layout.overlayCmds);
     } else {
       uiExecCmds(layout.overlayCmds);
+    }
+    if (uiHover && hitRegions.indexOf(uiHover) >= 0) {
+      uiRoundFill(uiHover.x, uiHover.y, uiHover.w, uiHover.h, [1, 1, 1, 0.09], 16);
     }
     if (s.seq !== null && s.seq !== lastAckedSeq) {
       lastAckedSeq = s.seq;
@@ -2716,21 +2787,40 @@ function uiHandle(r) {
   }
 }
 
+var uiHover = null;
+function uiHit(x, y) {
+  x /= uiScale;
+  y /= uiScale;
+  for (var i = hitRegions.length - 1; i >= 0; i--) {
+    var r = hitRegions[i];
+    if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return r;
+  }
+  return null;
+}
+
+function onidle(x, y) {
+  var next = uiHit(x, y);
+  if (uiHover === next) return;
+  uiHover = next;
+  uiRequestRedraw();
+}
+
+function onidleout() { onidle(-1, -1); }
+
 function onclick(x, y, but) {
   if (but === 2) return; // 忽略右键
   if (typeof x !== 'number' || typeof y !== 'number') return;
-  for (var i = hitRegions.length - 1; i >= 0; i--) {
-    var r = hitRegions[i];
-    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
-      uiHandle(r);
-      return;
-    }
-  }
+  var r = uiHit(x, y);
+  if (!r) return;
+  uiHandle(r);
+  // 外部命令没有本地状态变更，停绘后点击也要给 paint 一次重连机会。
+  if (uiLastPaintAt === null || uiNow() - uiLastPaintAt > UI_HELLO_GAP_MS) uiRequestRedraw();
 }
 
 function onresize() {
   // 尺寸变化：热区、布局缓存与文字测量缓存全部失效；几何只影响布局，不改拍位/音高。
   uiInvalidateLayout();
+  uiHover = null;
   uiTextCache = {};
   uiTextCacheCount = 0;
   uiRequestRedraw();

@@ -35,6 +35,7 @@ function truthy(v) {
  * 不修改传入的 clip/notes。
  */
 function unfoldClip(clip, ctx, outTargets, stats) {
+  if (!stats.byPitch) stats.byPitch = [];
   if (!clip) return;
   if (clip.is_midi_clip === 0 || clip.is_midi_clip === false) {
     stats.clipsNonMidi++;
@@ -152,8 +153,7 @@ function unfoldClip(clip, ctx, outTargets, stats) {
       outTargets.push(target);
       stats.targets++;
       stats.byRole[ctx.role]++;
-      if (pitch < 36) stats.belowRange++;
-      if (pitch > 84) stats.aboveRange++;
+      stats.byPitch[pitch] = (stats.byPitch[pitch] || 0) + 1;
     }
   }
 }
@@ -163,7 +163,7 @@ function unfoldClip(clip, ctx, outTargets, stats) {
  * snapshot: { tracks: [ { index, name, key?, role, isPlayingTrack?, clips: [...] } ] }
  * 返回 { targets, counts, issues }
  */
-function buildArrangementTargets(snapshot) {
+function buildArrangementTargets(snapshot, settings) {
   var tracks = (snapshot && snapshot.tracks) || [];
   var targets = [];
   var issues = [];
@@ -182,6 +182,7 @@ function buildArrangementTargets(snapshot) {
     targets: 0,
     belowRange: 0,
     aboveRange: 0,
+    byPitch: [],
     byRole: { left: 0, right: 0, unsplit: 0 },
   };
 
@@ -219,7 +220,19 @@ function buildArrangementTargets(snapshot) {
     return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
   });
 
+  updateRangeCounts(stats, settings);
   return { targets: targets, counts: stats, issues: issues };
+}
+
+// 调用方传入归一化设置。切换键数只访问 MIDI 音高桶，无需重读谱面或重建索引。
+function updateRangeCounts(stats, settings) {
+  var low = settings && settings.lowKey === 21 ? 21 : 36;
+  var size = settings && settings.keyboardSize;
+  var end = low + (size === 61 || size === 88 ? size : 49);
+  stats.belowRange = 0;
+  stats.aboveRange = 0;
+  for (var i = 0; i < low; i++) stats.belowRange += stats.byPitch[i] || 0;
+  for (var j = end; j < 128; j++) stats.aboveRange += stats.byPitch[j] || 0;
 }
 
 function countTargetsByRole(targets, role) {
@@ -240,6 +253,7 @@ function filterVisibleTargets(targets, policy) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     buildArrangementTargets: buildArrangementTargets,
+    updateRangeCounts: updateRangeCounts,
     unfoldClip: unfoldClip,
     countTargetsByRole: countTargetsByRole,
     filterVisibleTargets: filterVisibleTargets,

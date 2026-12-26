@@ -11,12 +11,20 @@
  * 音块下沿对应起音、上沿对应结束；音头越过判定线后，线下部分变暗，线上剩余部分继续缩短。
  */
 
-var PRACTICE_LOW_KEY = 36;   // C2
-var PRACTICE_HIGH_KEY = 84;  // C6
+var VM_KEYBOARD_RANGES = {
+  49: { keyboardSize: 49, lowKey: 36, highKey: 84 },  // C2–C6
+  61: { keyboardSize: 61, lowKey: 36, highKey: 96 },  // C2–C7
+  88: { keyboardSize: 88, lowKey: 21, highKey: 108 }, // A0–C8
+};
+
+function vmKeyboardRange(size) {
+  return VM_KEYBOARD_RANGES[size === 61 || size === 88 ? size : 49];
+}
 var VM_TOP_BAR_HEIGHT = 48;
 var VM_KEYBOARD_RATIO = 0.14;
-var VM_KEYBOARD_MIN_HEIGHT = 68;
-var VM_KEYBOARD_MAX_HEIGHT = 112;
+function vmKeyboardHeight(height) {
+  return Math.max(1, Math.round(height * VM_KEYBOARD_RATIO));
+}
 var VM_JUDGEMENT_RATIO = 0.8;
 var VM_SYMBOL_CLEAR_MS = 620;
 var VM_SYMBOL_FADE_MS = 320;
@@ -66,13 +74,14 @@ function vmRole(role) {
 }
 
 /*
- * 49 键 C2–C6 键盘几何（纯静态，不含按键状态）。
+ * 键盘几何（纯静态，不含按键状态），缺省沿用 49 键。
  * 白键等宽；黑键中心落在相邻白键交界的白键边界上，长度为白键的 62%。
  * 返回 { whiteKeys, blackKeys, keysByPitch, totalWhites, totalBlacks, unit, ... }
  */
-function buildKeyboardLayout(x, y, width, height) {
-  var low = PRACTICE_LOW_KEY;
-  var high = PRACTICE_HIGH_KEY;
+function buildKeyboardLayout(x, y, width, height, keyboardSize) {
+  var range = vmKeyboardRange(keyboardSize);
+  var low = range.lowKey;
+  var high = range.highKey;
   var whitePitches = [];
   for (var p = low; p <= high; p++) {
     if (!isBlackKey(p)) whitePitches.push(p);
@@ -110,6 +119,7 @@ function buildKeyboardLayout(x, y, width, height) {
   }
   return {
     x: x, y: y, width: width, height: height,
+    keyboardSize: range.keyboardSize, lowKey: low, highKey: high,
     unit: unit, whiteKeys: whiteKeys, blackKeys: blackKeys, keysByPitch: keysByPitch,
     totalWhites: whiteKeys.length, totalBlacks: blackKeys.length,
   };
@@ -117,11 +127,12 @@ function buildKeyboardLayout(x, y, width, height) {
 
 var _vmKeyboardCache = { key: '', layout: null };
 
-function vmCachedKeyboard(x, y, width, height) {
-  var key = x + ',' + y + ',' + width + ',' + height;
+function vmCachedKeyboard(x, y, width, height, keyboardSize) {
+  var size = vmKeyboardRange(keyboardSize).keyboardSize;
+  var key = x + ',' + y + ',' + width + ',' + height + ',' + size;
   if (_vmKeyboardCache.key !== key || !_vmKeyboardCache.layout) {
     _vmKeyboardCache.key = key;
-    _vmKeyboardCache.layout = buildKeyboardLayout(x, y, width, height);
+    _vmKeyboardCache.layout = buildKeyboardLayout(x, y, width, height, size);
   }
   return _vmKeyboardCache.layout;
 }
@@ -227,6 +238,7 @@ function vmSameTarget(rec, block) {
  *
  * input: {
  *   x, y, width, height,          // 演奏区外框（顶栏以下）
+ *   keyboardSize,                 // 可选 49、61 或 88，只影响显示音域
  *   currentBeat, previewBeats,    // 视觉拍位（可插值）、预览拍数
  *   beatsPerBar,                  // 可选，默认 4；仅用于小节线/小节号
  *   occurrences,                  // ylwin 的可见目标（对象或数组形式）
@@ -254,8 +266,7 @@ function buildPracticeView(input) {
   var feedbackOn = input.feedbackOn !== false;
   var nowMs = vmNum(input.nowMs, 0);
 
-  var keyboardHeight = Math.round(vmClamp(height * VM_KEYBOARD_RATIO, VM_KEYBOARD_MIN_HEIGHT, VM_KEYBOARD_MAX_HEIGHT));
-  if (keyboardHeight > height) keyboardHeight = Math.max(1, Math.floor(height));
+  var keyboardHeight = vmKeyboardHeight(height);
   var keyboardY = y + height - keyboardHeight;
   var waterfallTop = y;
   var waterfallHeight = Math.max(1, keyboardY - waterfallTop);
@@ -265,7 +276,7 @@ function buildPracticeView(input) {
   if (!(ppb > 0)) ppb = 1;
   var passedBeats = passedHeight / ppb;
 
-  var keyboard = vmCachedKeyboard(x, keyboardY, width, keyboardHeight);
+  var keyboard = vmCachedKeyboard(x, keyboardY, width, keyboardHeight, input.keyboardSize);
 
   var liveSet = {};
   var livePitches = [];
@@ -274,7 +285,7 @@ function buildPracticeView(input) {
     var lp = vmNum(rawLive[li], NaN);
     if (!isFinite(lp)) continue;
     lp = Math.round(lp);
-    if (lp < 0 || lp > 127) continue;
+    if (!keyboard.keysByPitch[lp]) continue;
     if (!liveSet[lp]) { liveSet[lp] = true; livePitches.push(lp); }
   }
 
@@ -340,7 +351,7 @@ function buildPracticeView(input) {
     if (!key) {
       // 越界音：只在可见时间窗内给出两端的最近音名和额外数量
       if (yEnd >= keyboardY || yOnset <= waterfallTop) continue;
-      var bucket = occ.pitch < PRACTICE_LOW_KEY ? hintBelow : hintAbove;
+      var bucket = occ.pitch < keyboard.lowKey ? hintBelow : hintAbove;
       bucket[occ.pitch] = true;
       continue;
     }
@@ -570,11 +581,12 @@ function vmDisplayBeat(snap, nowMs) {
 }
 
 /*
- * 逐键起音反馈的纯计时视图。同键只保留最新事件（按 t，其次 seq）；symbols 最多 49 个。
+ * 逐键起音反馈的纯计时视图。当前音域内每键只保留最新事件（按 t，其次 seq）。
  * 符号：620ms 清晰 + 320ms 淡出，共 940ms；命中另有约 340ms 扩散环与短促亮芯。
  * 返回 { symbols: [...], trails: [...] }
  */
-function vmComputeFeedback(onsets, trails, nowMs) {
+function vmComputeFeedback(onsets, trails, nowMs, keyboardSize) {
+  var range = vmKeyboardRange(keyboardSize);
   var now = vmNum(nowMs, 0);
   var byPitch = {};
   var list = Array.isArray(onsets) ? onsets : [];
@@ -583,7 +595,7 @@ function vmComputeFeedback(onsets, trails, nowMs) {
     if (!ev || typeof ev !== 'object') continue;
     var pitch = vmNum(ev.pitch, NaN);
     var t = vmNum(ev.t, NaN);
-    if (!isFinite(pitch) || !isFinite(t)) continue;
+    if (!isFinite(t) || pitch % 1 !== 0 || pitch < range.lowKey || pitch > range.highKey) continue;
     if (ev.kind !== 'hit' && ev.kind !== 'early' && ev.kind !== 'late') continue;
     var seq = vmNum(ev.seq, -1);
     var cur = byPitch[pitch];
@@ -623,6 +635,7 @@ function vmComputeFeedback(onsets, trails, nowMs) {
   var rawTrails = vmNormalizeTrails(trails);
   for (var j = 0; j < rawTrails.length; j++) {
     var tr = rawTrails[j];
+    if (tr.pitch % 1 !== 0 || tr.pitch < range.lowKey || tr.pitch > range.highKey) continue;
     var tAge = now - tr.endedAt;
     if (tAge < 0) tAge = 0;
     if (tAge >= VM_TRAIL_MS) continue;
@@ -643,11 +656,11 @@ function vmComputeFeedback(onsets, trails, nowMs) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    PRACTICE_LOW_KEY: PRACTICE_LOW_KEY,
-    PRACTICE_HIGH_KEY: PRACTICE_HIGH_KEY,
+    PRACTICE_LOW_KEY: VM_KEYBOARD_RANGES[49].lowKey,
+    PRACTICE_HIGH_KEY: VM_KEYBOARD_RANGES[49].highKey,
+    vmKeyboardRange: vmKeyboardRange,
     VM_TOP_BAR_HEIGHT: VM_TOP_BAR_HEIGHT,
-    VM_KEYBOARD_MIN_HEIGHT: VM_KEYBOARD_MIN_HEIGHT,
-    VM_KEYBOARD_MAX_HEIGHT: VM_KEYBOARD_MAX_HEIGHT,
+    vmKeyboardHeight: vmKeyboardHeight,
     VM_JUDGEMENT_RATIO: VM_JUDGEMENT_RATIO,
     VM_SYMBOL_CLEAR_MS: VM_SYMBOL_CLEAR_MS,
     VM_SYMBOL_FADE_MS: VM_SYMBOL_FADE_MS,

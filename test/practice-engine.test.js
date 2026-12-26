@@ -29,6 +29,35 @@ function playStart(engine, targets, beat) {
   return out;
 }
 
+test('键数切换仅更新音域统计，保留高低音、命中、活动示范和索引', () => {
+  const pitches = [20, 21, 35, 36, 84, 85, 96, 97, 108, 109];
+  const sn = snapshot([track('RH', 'right', [clip('notes', 0, 4,
+    pitches.map(p => note(p, 1, 1, { note_id: p })))])]);
+  const e = new PracticeEngine({ settings: { demoOn: true } });
+  e.setArrangementSnapshot(sn);
+  const index = e.visibleIndex;
+  playStart(e, null, 0);
+  e.tick(trAt(1, true));
+  assert.deepEqual(e.handleLiveBytes([144, 108, 90]), [144, 108, 90]);
+  const epoch = e.feedbackEpoch;
+  for (const [keyboardSize, lowKey, below, above] of [[49, 36, 3, 5], [61, 36, 3, 3], [88, 21, 1, 1], [72, 36, 3, 5]]) {
+    e.setSettings({ keyboardSize });
+    assert.equal(e.settings.keyboardSize, keyboardSize === 72 ? 49 : keyboardSize);
+    assert.equal(e.settings.lowKey, lowKey);
+    assert.equal(e.index.counts.belowRange, below);
+    assert.equal(e.index.counts.aboveRange, above);
+    assert.equal(e.visibleIndex, index);
+    assert.equal(e.feedbackEpoch, epoch);
+    assert.equal(e.lastJudgment.kind, 'hit');
+    assert.deepEqual(e.getLivePitches(), [108]);
+    assert.equal(e.getActiveDemoVoices().length, pitches.length);
+  }
+  e.setSettings({ keyboardSize: 88 });
+  e.setPublishedIndex({ version: e.scoreVersion + 1, snapshot: sn });
+  assert.equal(e.index.counts.belowRange, 1);
+  assert.equal(e.index.counts.aboveRange, 1);
+});
+
 test('T02 逻辑：LH 8 + RH 24 + 未分手；角色/手部模式筛选与隐藏计数正确', () => {
   const lh = []; for (let i = 0; i < 8; i++) lh.push(note(48 + i, i, 0.5, { note_id: 'L' + i }));
   const rh = []; for (let i = 0; i < 24; i++) rh.push(note(60 + (i % 12), i * 0.25, 0.25, { note_id: 'R' + i }));

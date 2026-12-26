@@ -58,17 +58,70 @@ test('49 键 C2–C6 几何：29 白 + 20 黑，真实键中心，黑键落在�
   assert.equal(V.isBlackKey(60), false);
 });
 
-test('演奏区几何（三档窗口）：键盘 14% clamp 68–112，判定线在瀑布 80%，每拍高度=线上高度/预览拍数', () => {
+test('同一窗口切换 49/61/88 键，覆盖完整音域且保持横向键位、纵向时值和缓存正确', () => {
+  const allPitches = Array.from({ length: 128 }, (_, pitch) => pitch);
+  const occurrences = allPitches.map(pitch => ({ pitch, role: 'right', onsetBeat: 4, endBeat: 5 }));
+  const onsets = allPitches.map(pitch => ({ pitch, kind: 'hit', t: 1900 }));
+  const trails = occurrences.map(o => ({ ...o, endedAt: 1900 }));
+  const baseline = viewOf({ occurrences });
+  let previous;
+  for (const [size, low, high, whites, blacks, first, last] of [
+    [49, 36, 84, 29, 20, 'C2', 'C6'],
+    [61, 36, 96, 36, 25, 'C2', 'C7'],
+    [88, 21, 108, 52, 36, 'A0', 'C8'],
+    [49, 36, 84, 29, 20, 'C2', 'C6'],
+  ]) {
+    const v = viewOf({ keyboardSize: size, occurrences, livePitches: allPitches, sustains: occurrences, trails });
+    const kb = v.keyboard;
+    assert.notEqual(kb, previous);
+    assert.equal(kb, viewOf({ keyboardSize: size }).keyboard);
+    previous = kb;
+    assert.deepEqual([kb.keyboardSize, kb.lowKey, kb.highKey, kb.totalWhites, kb.totalBlacks],
+      [size, low, high, whites, blacks]);
+    assert.equal(kb.keysByPitch[low].name, first);
+    assert.equal(kb.keysByPitch[high].name, last);
+    approx(kb.keysByPitch[low].x, 0);
+    approx(kb.keysByPitch[high].x + kb.unit, 1120);
+    for (const black of kb.blackKeys) {
+      approx(black.centerX, kb.keysByPitch[black.pitch - 1].x + kb.unit);
+      approx(black.centerX, kb.keysByPitch[black.pitch + 1].x);
+    }
+    assert.equal(v.verticals.length, whites);
+    assert.deepEqual(v.outOfRangeHints.map(h => [h.pitch, h.extra]), [[low - 1, low - 1], [high + 1, 126 - high]]);
+    const expected = allPitches.slice(low, high + 1);
+    assert.deepEqual(v.livePitches, expected);
+    assert.deepEqual(Object.keys(v.targetRoles).map(Number), expected);
+    const fb = V.vmComputeFeedback(onsets, trails, 2000, size);
+    for (const items of [v.blocks, v.sustainBeams, v.trailBeams, fb.symbols, fb.trails]) {
+      assert.deepEqual(items.map(item => item.pitch), expected);
+    }
+    for (const [i, block] of v.blocks.entries()) {
+      const center = kb.keysByPitch[block.pitch].centerX;
+      approx(block.x + block.w / 2, center);
+      approx(v.sustainBeams[i].x, center);
+      approx(v.trailBeams[i].x, center);
+      approx(block.y, baseline.blocks[0].y);
+      approx(block.h, baseline.blocks[0].h);
+    }
+  }
+  for (const keyboardSize of [undefined, null, -1, 76, NaN]) {
+    assert.equal(viewOf({ keyboardSize }).keyboard, previous);
+    assert.equal(V.vmComputeFeedback(onsets, [], 2000, keyboardSize).symbols.length, 49);
+  }
+});
+
+test('演奏区几何：键盘随内容高按 14% 缩放，判定线在瀑布 80%，每拍高度=线上高度/预览拍数', () => {
   const cases = [
-    { W: 760, H: 520, kb: 68 },
+    { W: 760, H: 520, kb: 66 },
     { W: 1120, H: 780, kb: 102 },
-    { W: 1400, H: 900, kb: 112 },
+    { W: 1400, H: 900, kb: 119 },
+    { W: 2560, H: 1440, kb: 195 },
   ];
   for (const c of cases) {
     const ch = c.H - TOP;
     const v = viewOf({ width: c.W, height: ch });
     assert.equal(v.keyboardHeight, c.kb, c.W + 'x' + c.H + ' keyboard height');
-    assert.equal(v.keyboardHeight, Math.round(Math.max(68, Math.min(112, ch * 0.14))));
+    assert.equal(v.keyboardHeight, Math.round(ch * 0.14));
     assert.equal(v.keyboardY, TOP + ch - c.kb);
     approx(v.judgementY, TOP + (v.keyboardY - TOP) * 0.8);
     approx(v.waterfall.pixelsPerBeat, (v.judgementY - TOP) / 8);

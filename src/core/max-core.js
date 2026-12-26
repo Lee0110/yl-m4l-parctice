@@ -191,10 +191,12 @@ function setTimer(ms) {
     return;
   }
   if (!timerOn) {
-    outlet(2, 'interval', ms);
-    outlet(2, 'start');
+    // Max metro 左入口以非零整数启动，可能同步返回首个 bang。
+    // 先提交状态，避免首拍内 syncTimer 再次启动自身。
     timerOn = true;
     timerMs = ms;
+    outlet(2, 'interval', ms);
+    outlet(2, 1);
   } else if (timerMs !== ms) {
     outlet(2, 'interval', ms);
     timerMs = ms;
@@ -261,6 +263,7 @@ function init() {
   windowDirty = true;
   uiDirty = true;
   uiPendingSeq = 0;
+  uiAckedSeq = 0;
   stateGraceUntil = now + STATE_RESTORE_GRACE_MS;
   if (persistedState && !persistedApplied && !userTouched) applyPersistedState();
   else publishScoreNow(now);
@@ -281,6 +284,7 @@ function releaseRuntime(reason) {
   transport.playing = false;
   playKnown = false;
   uiPendingSeq = 0;
+  uiAckedSeq = 0;
   uiLeaseUntil = 0;
   setTimer(0);
 }
@@ -688,7 +692,8 @@ function pollTransport(now) {
     if (observedPlaying !== transport.playing) force = true;
   }
 
-  var uiActive = now < uiLeaseUntil;
+  // 停播静止时不会有新的 paint。最后一帧已确认的窗口仍要能感知定位。
+  var uiActive = now < uiLeaseUntil || uiCanWake();
   var needFullStopped = !transport.playing && (force || (uiActive && now - lastStopFullPollAt >= STOP_FULL_POLL_MS));
   var temp = {
     beat: transport.beat, bpm: transport.bpm, playing: transport.playing,
@@ -779,6 +784,10 @@ function pollTransport(now) {
 
 function uiLeaseActive(now) { return runtimeState === 'active' && initialized && now < uiLeaseUntil; }
 
+function uiCanWake() {
+  return uiAckedSeq > 0 && uiAckedSeq === uiSeq && uiPendingSeq === 0;
+}
+
 function wakeUi(now, force) {
   // 旧动画由 UI 在 uiHello/长间隔时自行清理；核心保留最近的判定/起音，
   // 刚命中后打开窗口仍能看到余留反馈。
@@ -797,9 +806,9 @@ function uiHello() { cmd('uiHello'); }
 
 function uiAck(seq) {
   var n = Number(seq);
-  if (!isFinite(n)) return;
-  if (n > uiAckedSeq) uiAckedSeq = n;
-  if (uiPendingSeq > 0 && n >= uiPendingSeq) uiPendingSeq = 0;
+  if (!uiPendingSeq || n !== uiPendingSeq) return;
+  uiAckedSeq = n;
+  uiPendingSeq = 0;
   uiLeaseUntil = nowMs() + UI_LEASE_MS;
 }
 
@@ -894,6 +903,7 @@ function buildUiSnapshot(now, currentWinId) {
     accompanyOn: (engine.settings.accompanyOn && engine.settings.handMode !== 'both') ? 1 : 0,
     feedbackOn: engine.settings.feedbackOn ? 1 : 0,
     previewBeats: engine.settings.previewBeats,
+    keyboardSize: engine.settings.keyboardSize,
     displayMode: engine.settings.displayMode,
     hitMs: engine.settings.hitMs,
     earlyLateMs: engine.settings.earlyLateMs,
@@ -914,7 +924,15 @@ function buildUiSnapshot(now, currentWinId) {
 }
 
 function pumpUi(now, force) {
-  if (!uiLeaseActive(now)) return;
+  if (!uiLeaseActive(now)) {
+    // 静止到期不等同于关窗。首次变化仅请求一次重绘，不排队、不发谱面。
+    // 只有窗口真的 paint 并回送 uiHello 后，才恢复最新快照。
+    if (runtimeState === 'active' && initialized && uiDirty && uiCanWake()) {
+      uiAckedSeq = 0;
+      outlet(1, 'ylwake');
+    }
+    return;
+  }
   if (!force && now < nextUiSendAt) return;
   if (uiPendingSeq > 0 && now >= uiPendingSince && now - uiPendingSince < UI_STALL_RESEND_MS) {
     // 一帧在途时不排队；等待下一次 paint 的 ack。
@@ -1064,7 +1082,7 @@ function setSetting(key, value) {
     partial[key] = String(value);
   } else if (key === 'displayMode') {
     partial[key] = String(value);
-  } else if (key === 'previewBeats' || key === 'hitMs' || key === 'earlyLateMs' || key === 'calibrationMs') {
+  } else if (key === 'keyboardSize' || key === 'previewBeats' || key === 'hitMs' || key === 'earlyLateMs' || key === 'calibrationMs') {
     partial[key] = Number(value);
   } else {
     return;
@@ -1074,7 +1092,8 @@ function setSetting(key, value) {
   persistNow();
   emitDeviceState();
   uiDirty = true;
-  windowDirty = true;
+  // 音域仅改变键盘投影，已有窗口包含全部音高。
+  if (key !== 'keyboardSize') windowDirty = true;
   if (transport.valid && transport.playing) {
     var now = nowMs();
     pumpUi(now, true);
