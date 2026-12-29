@@ -83,6 +83,11 @@ function MaxLomGateway(LiveAPICtor) {
   this._readCache = null;
   this.lastError = '';
   this.notesCalls = 0;
+  this.hostNoteMaxMs = 0;
+  this.noteWatches = new Map();
+  this.observeLoop = false;
+  this.notesChanged = false;
+  this.watchFailed = false;
 }
 
 MaxLomGateway.prototype._api = function (path) {
@@ -95,12 +100,65 @@ MaxLomGateway.prototype._api = function (path) {
   return api;
 };
 
-MaxLomGateway.prototype.beginRead = function () {
+MaxLomGateway.prototype.beginRead = function (observeLoop) {
   this._readCache = new Map();
+  this.observeLoop = !!observeLoop;
+  this.notesChanged = false;
+  this.noteWatches.forEach(function (w) { w.used = false; });
+};
+
+MaxLomGateway.prototype._unwatch = function (path, w) {
+  w.live = false;
+  this.noteWatches.delete(path);
+  try { w.api.property = ''; } catch (e) { /* 对象可能已经移除 */ }
 };
 
 MaxLomGateway.prototype.endRead = function () {
+  var self = this;
+  this.noteWatches.forEach(function (w, path) {
+    if (!w.used) self._unwatch(path, w);
+  });
   this._readCache = null;
+};
+
+MaxLomGateway.prototype.clearWatches = function () {
+  var self = this;
+  this.noteWatches.forEach(function (w, path) { self._unwatch(path, w); });
+  this.notesChanged = false;
+  this.observeLoop = false;
+};
+
+// 仅播放循环内的活动 MIDI 片段使用 notes 通知。回调只标记变化，
+// 不在通知中访问 LOM 或发布目标。无有效 ID 或不支持订阅时保留原轮询。
+MaxLomGateway.prototype.noteWatch = function (path, key) {
+  if (!this.observeLoop || this.watchFailed || !this._readCache) return null;
+  var w = this.noteWatches.get(path);
+  try {
+    var current = this._readCache.get(path);
+    if (!current || !('property' in current) || !Number(current.id) || String(current.id) !== key) return null;
+    if (w && (w.key !== key || String(w.api.id) !== key || w.api.property !== 'notes')) {
+      this._unwatch(path, w);
+      w = null;
+    }
+    if (!w) {
+      if (this.noteWatches.size >= 16) return null;
+      var self = this;
+      w = { key: key, live: true, dirty: true };
+      w.api = new this.LiveAPI(function () {
+        if (w.live) { w.dirty = true; self.notesChanged = true; }
+      }, path);
+      w.api.property = 'notes';
+      if (String(w.api.id) !== key || w.api.property !== 'notes') throw new Error('notes unavailable');
+      this.noteWatches.set(path, w);
+    }
+    w.used = true;
+    return w;
+  } catch (e) {
+    if (w) this._unwatch(path, w);
+    this.watchFailed = true;
+    this.clearWatches();
+    return null;
+  }
 };
 
 MaxLomGateway.prototype.getCount = function (path, child) {
@@ -143,17 +201,31 @@ MaxLomGateway.prototype.getOwnTrackPath = function () {
   return p;
 };
 
-MaxLomGateway.prototype.getNotes = function (clipPath) {
+MaxLomGateway.prototype.getNotes = function (clipPath, memo) {
   var api = this._api(clipPath);
   this.notesCalls++;
+  var watch = this.noteWatches.get(clipPath);
+  // 先清标记，读取过程中收到的新通知留给下一拍。失败重试仍走强制读取。
+  if (watch) watch.dirty = false;
   var res;
   try {
+    var start = Date.now();
     res = api.call('get_notes_extended', 0, 128, 0, 1000000);
+    this.hostNoteMaxMs = Math.max(this.hostNoteMaxMs, Date.now() - start);
   } catch (e) {
     this.lastError = 'get_notes_extended failed: ' + String((e && e.message) || e);
     throw new Error(this.lastError);
   }
   try {
+    // 仍然每次询问 Live。只对完全一致的不可变字符串复用上次成功的规范化结果。
+    if (memo && typeof res === 'string') {
+      memo.text = res;
+      if (res === memo.previous && memo.notes) {
+        this.lastError = '';
+        memo.hit = true;
+        return memo.notes;
+      }
+    }
     var notes = parseNotesResult(res);
     this.lastError = '';
     return notes;

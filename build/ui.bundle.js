@@ -36,6 +36,8 @@ var VM_TRAIL_MS = 520;
 var VM_MAX_EXTRAPOLATE_MS = 400;
 var VM_MATCH_BEAT_TOL = 1e-4; // sustain/trail 与 occurrence 起止拍匹配容差（核心快照拍位保留 5 位小数）
 var VM_ROLE_ORDER = ['left', 'right', 'unsplit'];
+// 模块私有 token：只有 uiNormOccurrence 规范化后的对象才带这个引用（JSON 无法伪造）。
+var VM_READY_TOKEN = {};
 
 var WHITE_PCS = [0, 2, 4, 5, 7, 9, 11];
 var BLACK_PCS = [1, 3, 6, 8, 10];
@@ -145,6 +147,8 @@ function vmClearCaches() {
 
 function vmNormalizeOccurrence(raw, index) {
   if (!raw) return null;
+  // UI（uiNormOccurrence）与视图共用同一规范化口径：带私有 token 的对象直接复用，避免逐帧重建。
+  if (!Array.isArray(raw) && typeof raw === 'object' && raw._vmReady === VM_READY_TOKEN) return raw;
   var id, visualId, pitch, onsetBeat, endBeat, role, velocity, isPreviewCopy, roundIndex;
   var baseOnsetBeat = NaN, baseEndBeat = NaN;
   if (Array.isArray(raw)) {
@@ -234,6 +238,44 @@ function vmSameTarget(rec, block) {
   return true;
 }
 
+// UI 窗口在下一条 ylwin 前保持不变，连奏关系只需计算一次。
+// 模块调用者仍可逐帧传入可变数组，此时从本次规范化结果重新计算。
+function vmPrepareWindow(occurrences) {
+  // 同音连奏：若一个出现结束于另一个同音出现的起音，渲染时在边界各收 1px 留可见间隙。
+  // 同音连奏边界索引：按 1e-6 量化为桶，查询时检查相邻 3 个桶并做精确 |a-b|<=1e-6 比较，
+  // 与旧实现的逐项扫描判定完全等价（跨半格边界也不会漏判），同时避免 O(k²) 扫描。
+  var onsetBuckets = {};
+  var endBuckets = {};
+  function addBucket(map, key, beat) {
+    var arr = map[key];
+    if (!arr) { arr = []; map[key] = arr; }
+    arr.push(beat);
+  }
+  function hasWithin(map, pitch, beat) {
+    var k = Math.round(beat * 1e6);
+    for (var d = -1; d <= 1; d++) {
+      var arr = map[pitch + '|' + (k + d)];
+      if (!arr) continue;
+      for (var ai = 0; ai < arr.length; ai++) {
+        if (Math.abs(arr[ai] - beat) <= 1e-6) return true;
+      }
+    }
+    return false;
+  }
+  for (var ti = 0; ti < occurrences.length; ti++) {
+    var to = occurrences[ti];
+    addBucket(onsetBuckets, to.pitch + '|' + Math.round(to.onsetBeat * 1e6), to.onsetBeat);
+    addBucket(endBuckets, to.pitch + '|' + Math.round(to.endBeat * 1e6), to.endBeat);
+  }
+  var gaps = [];
+  for (var i = 0; i < occurrences.length; i++) {
+    var occ = occurrences[i];
+    gaps.push((hasWithin(onsetBuckets, occ.pitch, occ.endBeat) ? 1 : 0)
+      | (hasWithin(endBuckets, occ.pitch, occ.onsetBeat) ? 2 : 0));
+  }
+  return { token: VM_READY_TOKEN, occurrences: occurrences, gaps: gaps };
+}
+
 /*
  * 构建演奏区视图（瀑布 + 经过区 + 键盘 + 网格 + 循环标记 + 持续重合/余光 + 越界提示）。
  *
@@ -292,21 +334,20 @@ function buildPracticeView(input) {
 
   // ---- 目标键框：当前与预览内要用到的键（过去音不留框），左右角色有序 ----
   var rawOcc = Array.isArray(input.occurrences) ? input.occurrences : [];
-  var occurrences = [];
-  for (var oi = 0; oi < rawOcc.length; oi++) {
-    var no = vmNormalizeOccurrence(rawOcc[oi], oi);
-    if (no) occurrences.push(no);
+  var prepared = input.preparedWindow;
+  var occurrences = rawOcc;
+  if (!prepared || prepared.token !== VM_READY_TOKEN || prepared.occurrences !== rawOcc) {
+    occurrences = [];
+    for (var oi = 0; oi < rawOcc.length; oi++) {
+      var no = vmNormalizeOccurrence(rawOcc[oi], oi);
+      if (no) occurrences.push(no);
+    }
+    prepared = vmPrepareWindow(occurrences);
   }
   var targetRoles = {};
   var roleFlags = {};
-  // 同音连奏：若一个出现结束于另一个同音出现的起音，渲染时在边界各收 1px 留可见间隙。
-  var onsetsByPitch = {};
-  var endsByPitch = {};
   for (var ti = 0; ti < occurrences.length; ti++) {
     var to = occurrences[ti];
-    if (!onsetsByPitch[to.pitch]) { onsetsByPitch[to.pitch] = []; endsByPitch[to.pitch] = []; }
-    onsetsByPitch[to.pitch].push(to.onsetBeat);
-    endsByPitch[to.pitch].push(to.endBeat);
     if (!(to.endBeat > currentBeat + 1e-9)) continue;                       // 已结束的过去音不留框
     if (!(to.onsetBeat < currentBeat + previewBeats - 1e-9)) continue;      // 预览窗口之外
     if (!keyboard.keysByPitch[to.pitch]) continue;
@@ -332,15 +373,8 @@ function buildPracticeView(input) {
     var yEnd = judgementY - (occ.endBeat - currentBeat) * ppb;      // 上沿（结束）
     var yOnset = judgementY - (occ.onsetBeat - currentBeat) * ppb;  // 下沿（起音）
     // 同音连奏相邻边界（前一个 end == 后一个 onset）各收 1px，形成可见间隙。
-    var samePitchOnsets = onsetsByPitch[occ.pitch] || [];
-    var samePitchEnds = endsByPitch[occ.pitch] || [];
-    var gapTop = 0, gapBottom = 0;
-    for (var gi2 = 0; gi2 < samePitchOnsets.length; gi2++) {
-      if (Math.abs(samePitchOnsets[gi2] - occ.endBeat) <= 1e-6) { gapTop = 1; break; }
-    }
-    for (var gj2 = 0; gj2 < samePitchEnds.length; gj2++) {
-      if (Math.abs(samePitchEnds[gj2] - occ.onsetBeat) <= 1e-6) { gapBottom = 1; break; }
-    }
+    var gapTop = prepared.gaps[bi] & 1;
+    var gapBottom = (prepared.gaps[bi] >> 1) & 1;
     if (gapTop || gapBottom) {
       var adjEnd = yEnd + gapTop;
       var adjOnset = yOnset - gapBottom;
@@ -465,10 +499,15 @@ function buildPracticeView(input) {
     beats.push({ beat: b, y: by, isBar: isBar });
     if (isBar) barLabels.push({ beat: b, y: by, bar: Math.floor(b / beatsPerBar) + 1, text: String(Math.floor(b / beatsPerBar) + 1) });
   }
-  var verticals = [];
-  for (var vi = 0; vi < keyboard.whiteKeys.length; vi++) {
-    var vk = keyboard.whiteKeys[vi];
-    verticals.push({ x: vk.x, pitch: vk.pitch, octave: vk.pitch % 12 === 0 });
+  var verticals = keyboard._verticals;
+  if (!verticals) {
+    verticals = [];
+    for (var vi = 0; vi < keyboard.whiteKeys.length; vi++) {
+      var vk = keyboard.whiteKeys[vi];
+      verticals.push({ x: vk.x, pitch: vk.pitch, octave: vk.pitch % 12 === 0 });
+    }
+    try { Object.defineProperty(keyboard, '_verticals', { value: verticals, enumerable: false }); }
+    catch (e) { /* 缓存失败只影响重算，不改变输出 */ }
   }
 
   // ---- 循环折返：紫色虚线；后续轮次降低明度；只给最近的折返点铺一次字 ----
@@ -677,18 +716,19 @@ if (typeof module !== 'undefined' && module.exports) {
     vmDisplayBeat: vmDisplayBeat,
     vmComputeFeedback: vmComputeFeedback,
     clearCaches: vmClearCaches,
+    VM_READY_TOKEN: VM_READY_TOKEN,
   };
 }
 
 
 /* ===== practice-ui.js ===== */
-/* global mgraphics, outlet, Date, Task */
+/* global mgraphics, outlet, Date, Task, MaxString */
 
 /*
  * YL 练琴 浮窗 UI（Max v8ui / mgraphics，PRD2 M2）。
  *
  * 只负责绘制与点击命令；权威状态全部由核心通过消息推送：
- *   收：ylsnap(JSON 最新状态)、ylwin(JSON 可见目标窗口)、
+ *   收：ylframe(命名缓冲区、序号) 或 ylsnap(JSON 最新状态)、ylwin(JSON 可见目标窗口)、
  *       yltracks(JSON 轨道清单)、yldiag(JSON 诊断，仅诊断展开时)
  *   发：outlet(0, 'cmd', ...)：uiHello / uiAck seq /
  *       set <key> <value> / panic / applyRoles <JSON> / settingsOpen 1|0 / diag 1|0 / retry
@@ -804,6 +844,38 @@ var uiLastEpoch = null;
 var uiLastSnapWallAt = null;    // 上一份已处理快照的到达墙钟
 var uiLastSnapT = null;         // 上一份已处理快照的采样时间戳 t
 
+// v0.3 自适应降级（只由实际 paint 耗时与播放帧间隔驱动；核心只负责按报告降低送帧频率）。
+// 阈值是首轮工程值，需在真机标定；即使降级，键位、时值、判定线、三种计时符号与实按填充仍完整。
+var UI_PAINT_WARN_MS = 8;
+var UI_PAINT_BAD_MS = 14;
+var UI_INTERVAL_WARN_MS = 24;
+var UI_INTERVAL_BAD_MS = 34;
+var UI_FAST_PAINT_MS = 6;
+// 恢复时校验“降级档自身的送帧节奏之外没有外部拖慢”：1 级核心按 20ms 送帧，2 级按 33ms。
+var UI_RECOVER_MAX_INTERVAL_1 = 23;
+var UI_RECOVER_MAX_INTERVAL_2 = 36;
+var UI_RECOVER_FRAMES = 40;
+// 恢复前按本档实测耗时估算上一档开销的名义倍率（正常档/1 级 ≈ 1.75，1 级/2 级 ≈ 1.5）。
+// 不使用降级瞬间可能含瞬时尖峰的 EWMA 作为永久参考；若试探恢复后在 120 帧内
+// 又跌回同档，说明名义倍率偏低，直接把该档倍率升至保守上限，避免反复试探。
+var UI_RECOVER_FACTOR_1 = 1.75;
+var UI_RECOVER_FACTOR_2 = 1.5;
+var UI_RECOVER_GUARD_FRAMES = 120;
+var UI_RECOVER_BACKOFF_FRAMES = 120;
+var UI_RECOVER_RECHECK_FRAMES = 600;
+var UI_RAW_SLOW_FRAMES = 4;
+var UI_FACTOR_MAX = 2.2;
+var uiDegradeLevel = 0;
+var uiPerf = {
+  paints: 0, paintEwma: 0, intervalEwma: 0, lastPaintAt: null,
+  lastPaintMs: 0, lastIntervalMs: 0, maxPaintMs: 0,
+  playFrames: 0, over25: 0, slowIntervals: 0, maxIntervalMs: 0,
+  slowStreak: 0, fastStreak: 0, degrade: 0, recoveries: 0, downgrades: 0,
+  levelPaintMs: [0, 0, 0], paintFactor: [1, UI_RECOVER_FACTOR_1, UI_RECOVER_FACTOR_2],
+  recoveryGuardUntil: [0, 0, 0], recoveryBackoffUntil: [0, 0, 0],
+  levelRawSlowFrames: [0, 0, 0],
+};
+
 // ---------------------------------------------------------------- 基础绘制
 
 function uiWithAlpha(c, a) {
@@ -844,8 +916,11 @@ function strokeRect(x, y, w, h, color, lw) {
   mgraphics.stroke();
 }
 
+var uiFontSize = null;
 function uiUseFont(size) {
-  mgraphics.select_font_face(UI_FONT);
+  if (uiFontSize === size) return;
+  if (uiFontSize === null) mgraphics.select_font_face(UI_FONT);
+  uiFontSize = size;
   mgraphics.set_font_size(size);
 }
 
@@ -999,6 +1074,12 @@ function uiHasPath() {
 
 function uiDisc(cx, cy, r, color) {
   if (!(r > 0)) return;
+  if (typeof mgraphics.ellipse === 'function') {
+    mgraphics.set_source_rgba(color[0], color[1], color[2], color[3]);
+    mgraphics.ellipse(cx - r, cy - r, 2 * r, 2 * r);
+    mgraphics.fill();
+    return;
+  }
   var step = Math.max(1, r / 5);
   for (var dy = -r; dy <= r + 0.001; dy += step) {
     var hw = Math.sqrt(Math.max(0, r * r - dy * dy));
@@ -1008,6 +1089,13 @@ function uiDisc(cx, cy, r, color) {
 
 function uiRing(cx, cy, r, lw, color) {
   if (!(r > 0)) return;
+  if (typeof mgraphics.ellipse === 'function') {
+    mgraphics.set_source_rgba(color[0], color[1], color[2], color[3]);
+    mgraphics.set_line_width(lw);
+    mgraphics.ellipse(cx - r, cy - r, 2 * r, 2 * r);
+    mgraphics.stroke();
+    return;
+  }
   var step = Math.max(1.5, r / 7);
   for (var dy = -r; dy <= r + 0.001; dy += step) {
     var hw = Math.sqrt(Math.max(0, r * r - dy * dy));
@@ -1263,11 +1351,18 @@ function uiNormOccurrence(raw, i) {
   if (!isFinite(pitch) || !isFinite(onset) || !isFinite(end)) return null;
   if (pitch < 0 || pitch > 127) return null;
   if (!(end > onset + 1e-9)) return null;
-  return {
+  var out = {
     id: id, visualId: visualId, pitch: Math.round(pitch), onsetBeat: onset, endBeat: end,
     role: (role === 'left' || role === 'right') ? role : 'unsplit',
     velocity: velocity, isPreviewCopy: copy, roundIndex: round
   };
+  // 标记已按同一口径规范化：view-model 每帧直接复用，避免 640+ 个出现重复解析与分配。
+  // 非枚举属性，不改变消息/比较结果。
+  try {
+    var readyToken = typeof VM_READY_TOKEN !== 'undefined' ? VM_READY_TOKEN : null;
+    if (readyToken) Object.defineProperty(out, '_vmReady', { value: readyToken, enumerable: false });
+  } catch (e) { /* 老引擎缺少 defineProperty 时仅失去复用优化 */ }
+  return out;
 }
 
 function uiNormalizeSnap(raw, now) {
@@ -1491,8 +1586,34 @@ function uiSendHello(resetFeedback) {
     uiResetFeedback();
     uiLastSnapWallAt = null;
     uiLastSnapT = null;
+    uiPerfResetOnReconnect();
   }
   uiEmit(['uiHello']);
+}
+
+// 窗口重开/长时间停绘后：旧的降级结论与帧间隔不沿用；若此前在降级，通知核心恢复默认送帧间隔。
+function uiPerfResetOnReconnect() {
+  var was = uiPerf.degrade;
+  uiPerf.paintEwma = 0;
+  uiPerf.intervalEwma = 0;
+  uiPerf.lastPaintAt = null;
+  uiPerf.lastPaintMs = 0;
+  uiPerf.lastIntervalMs = 0;
+  uiPerf.maxPaintMs = 0;
+  uiPerf.playFrames = 0;
+  uiPerf.over25 = 0;
+  uiPerf.slowIntervals = 0;
+  uiPerf.maxIntervalMs = 0;
+  uiPerf.slowStreak = 0;
+  uiPerf.fastStreak = 0;
+  uiPerf.degrade = 0;
+  uiPerf.levelPaintMs = [0, 0, 0];
+  uiPerf.paintFactor = [1, UI_RECOVER_FACTOR_1, UI_RECOVER_FACTOR_2];
+  uiPerf.recoveryGuardUntil = [0, 0, 0];
+  uiPerf.recoveryBackoffUntil = [0, 0, 0];
+  uiPerf.levelRawSlowFrames = [0, 0, 0];
+  uiDegradeLevel = 0;
+  if (was > 0) uiEmit(['uiPerf', 0, 0, 0]);
 }
 
 // 核心闲置后只敲门。隐藏窗口不应在未 paint 时恢复数据流。
@@ -1518,6 +1639,57 @@ function uiMaybeUpdateTracksFromSnap(list) {
   uiTracksFromSnap = true;
   uiTracksRev++;
   uiEnsureDraft(false);
+}
+
+// 同一个缓冲区仅存最新帧。消息中不携带每帧变化的 JSON 符号。
+var uiFrameReader = null;
+var uiLoopWindows = new Map();
+var uiLoopSize = 0;
+var uiFrameSeq = 0;
+function ylframe(name, seq) {
+  var packet;
+  try {
+    if (!uiFrameReader || uiFrameReader.name !== name) {
+      uiFrameReader = new MaxString();
+      uiFrameReader.name = name;
+      uiFrameSeq = 0;
+      winData = null;
+      uiLoopWindows.clear();
+      uiLoopSize = 0;
+    }
+    if (seq <= uiFrameSeq) return;
+    packet = JSON.parse(uiFrameReader.stringify());
+    if (!packet || !packet.snap) throw new Error('invalid frame');
+    if (packet.snap.seq !== seq) {
+      uiEmit(['uiFrameRetry', seq, 0]);
+      return;
+    }
+  } catch (e) {
+    // 宿主没有相同的读写能力时，让核心从完整窗口恢复旧协议。
+    uiEmit(['uiFrameRetry', seq, 1]);
+    return;
+  }
+  if (packet.reset) {
+    winData = null;
+    uiLoopWindows.clear();
+    uiLoopSize = 0;
+  }
+  if (packet.win) {
+    ylwin(packet.win, true);
+    if (winData && winData.loopActive && uiLoopWindows.size < 32
+        && uiLoopSize + winData.occurrences.length <= 8192) {
+      uiLoopWindows.set(winData.id, winData);
+      uiLoopSize += winData.occurrences.length;
+    }
+  } else if (uiLoopWindows.has(packet.snap.winId)) {
+    winData = uiLoopWindows.get(packet.snap.winId);
+  }
+  if (!winData || winData.id !== packet.snap.winId || winData.version !== packet.snap.scoreVersion) {
+    uiEmit(['uiFrameRetry', seq, 0]);
+    return;
+  }
+  uiFrameSeq = seq;
+  ylsnap(packet.snap);
 }
 
 function ylsnap(json) {
@@ -1554,7 +1726,7 @@ function ylsnap(json) {
   uiRequestRedraw();
 }
 
-function ylwin(json) {
+function ylwin(json, grouped) {
   var raw = uiParseJson(json);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
   if (!Array.isArray(raw.occurrences)) return; // 缺字段的坏窗口不误清当前画面
@@ -1589,12 +1761,12 @@ function ylwin(json) {
   winData = {
     id: id, idN: isFinite(idNum) ? idNum : NaN,
     version: version, versionN: isFinite(version) ? version : NaN,
-    occurrences: occ,
+    occurrences: occ, prepared: vmPrepareWindow(occ),
     loopActive: uiTruthy(raw.loopActive),
     loopInfo: raw.loopInfo && typeof raw.loopInfo === 'object' ? raw.loopInfo : null,
     loopMarkers: markers
   };
-  uiRequestRedraw();
+  if (!grouped) uiRequestRedraw();
 }
 
 function yltracks(json) {
@@ -1898,6 +2070,22 @@ function uiDiagLines() {
         lines.push(typeof lv === 'string' ? lv : uiJsonLine(lv));
       }
       return lines.length ? lines : ['等待诊断数据…'];
+    }
+    if (raw.midiPath) {
+      lines.push('现场 MIDI · ' + (raw.midiPath === 'direct' ? '直通' : '同音仲裁')
+        + ' · 按下 ' + raw.liveOn + ' / 松开 ' + raw.liveOff);
+      lines.push('画面 >25 ms ' + uiPerf.over25 + ' · >50 ms ' + uiPerf.slowIntervals + ' / ' + uiPerf.playFrames
+        + ' · 最长 ' + Math.round(uiPerf.maxIntervalMs) + ' ms');
+      if (raw.playingTicksOver25 !== undefined) {
+        lines.push('播放心跳 >25 ms ' + raw.playingTicksOver25 + ' · 最长 ' + raw.longestPlayingGap
+          + ' ms · 元数据峰值 ' + raw.metaMaxMs + ' ms');
+      }
+      lines.push('绘制峰值 ' + Math.round(uiPerf.maxPaintMs) + ' ms · 读谱峰值 ' + raw.maxScoreMs + ' ms');
+      lines.push('调度中断 ' + raw.schedulerGaps + ' · 判定异常 ' + raw.feedbackErrors);
+      if (raw.frameBuffer !== undefined) {
+        lines.push('帧缓冲 ' + (raw.frameBuffer ? '开' : '回退') + ' · 循环窗口复用 ' + raw.loopWindowHits);
+        lines.push('监听片段 ' + raw.watches + ' · 音符读取 ' + raw.hostNoteReads + ' · 宿主读取峰值 ' + raw.hostNoteMaxMs + ' ms');
+      }
     }
     var keys = Object.keys(raw);
     for (var k = 0; k < keys.length && k < UI_DIAG_MAX_LINES; k++) {
@@ -2292,29 +2480,138 @@ function drawWhiteKeyFrames(key, roles, keyboard, inset, lw) {
   }
 }
 
+// 仅合并同一图层、不相交的矩形。旧绘图上下文缺少路径操作时逐个填充。
+function uiFillSeries(items, color, project) {
+  var batched = typeof mgraphics.new_path === 'function';
+  var count = 0;
+  if (batched) mgraphics.new_path();
+  function add(x, y, w, h) {
+    if (!(w > 0 && h > 0)) return;
+    if (batched) { mgraphics.rectangle(x, y, w, h); count++; }
+    else fillRect(x, y, w, h, color);
+  }
+  for (var i = 0; i < items.length; i++) project(items[i], add);
+  if (count) {
+    mgraphics.set_source_rgba(color[0], color[1], color[2], color[3]);
+    mgraphics.fill();
+  }
+}
+
+// 密集音块按角色与预览明度合并填充，矩形渐变按条带分层。
+// 同音和相邻黑白键可能交叠。相交音块依次放到更高图层，后续无交叠
+// 的音块则可复用前面的图层。每层只合并互不遮挡的矩形。
+function uiDrawBatchedBlocks(blocks, dl) {
+  if (blocks.length < 32 || typeof mgraphics.new_path !== 'function') return false;
+  if (dl < 1 && uiCanNativeGradient()) return false;
+  var layers = [];
+  var columns = [];
+  function drawLayer(groups) {
+    for (var key in groups) {
+      var list = groups[key];
+      var base = uiRoleColor(list[0].role);
+      var preview = list[0].isPreviewCopy;
+      var alpha = preview ? 0.42 : 0.95;
+      var shaded = [];
+      uiFillSeries(list, uiWithAlpha(base, alpha), function (b, add) {
+        if (dl < 1 && b.futureH >= 5 && b.w >= 8) shaded.push(b);
+        else add(b.x, b.futureY, b.w, b.futureH);
+      });
+      if (shaded.length) {
+        var top = uiWithAlpha(uiLighten(base, 0.16), alpha);
+        var bottom = uiWithAlpha(uiMix(base, [0, 0, 0, 1], 0.06), alpha);
+        uiFillSeries(shaded, top, function (b, add) { add(b.x + 1, b.futureY, b.w - 2, 1); });
+        uiFillSeries(shaded, bottom, function (b, add) { add(b.x + 1, b.futureY + b.futureH - 1, b.w - 2, 1); });
+        for (var band = 0; band < 4; band++) {
+          uiFillSeries(shaded, uiMix(top, bottom, (band + 0.5) / 4), function (b, add) {
+            var step = (b.futureH - 2) / 4;
+            add(b.x, b.futureY + 1 + step * band, b.w, step + 0.5);
+          });
+        }
+      }
+      uiFillSeries(list, uiWithAlpha(base, preview ? 0.30 : 0.58), function (b, add) {
+        add(b.x, b.passedY, b.w, b.passedH);
+      });
+      uiFillSeries(list, uiWithAlpha(uiLighten(base, 0.35), 0.95), function (b, add) {
+        if (b.sideTick) add(b.sideTick === 'left' ? b.x : b.x + b.w - 2, b.y, 2, b.h);
+      });
+    }
+  }
+  for (var j = 0; j < blocks.length; j++) {
+    var b = blocks[j];
+    var p = b.pitch;
+    var bottom = b.y + b.h;
+    if (j && bottom > blocks[j - 1].y + blocks[j - 1].h + 1e-6) return false;
+    var depth = 0;
+    for (var q = p - 1; q <= p + 1; q++) {
+      var prev = columns[q];
+      if (prev && bottom > prev.top && b.x < prev.right && b.x + b.w > prev.left) {
+        depth = Math.max(depth, prev.depth + 1);
+      }
+    }
+    // 保留较早长音的上沿。非时序输入或极密集重叠回退逐块绘制。
+    if (depth > 16) return false;
+    var same = columns[p];
+    columns[p] = { top: same ? Math.min(same.top, b.y) : b.y, depth: depth, left: b.x, right: b.x + b.w };
+    if (!layers[depth]) layers[depth] = {};
+    var groups = layers[depth];
+    var k = b.role + (b.isPreviewCopy ? 'Copy' : '');
+    if (!groups[k]) groups[k] = [];
+    groups[k].push(b);
+  }
+  for (var i = 0; i < layers.length; i++) drawLayer(layers[i]);
+  return true;
+}
+
+// 循环很短时，整个预览区可能有多条折返线。每条线一次描边，避免逐段填充。
+function uiLoopDashes(x, y, width, color) {
+  if (typeof mgraphics.set_dash === 'function' && uiHasPath()) {
+    try {
+      mgraphics.set_source_rgba(color[0], color[1], color[2], color[3]);
+      mgraphics.set_line_width(1.5);
+      mgraphics.set_dash(6, 5);
+      mgraphics.move_to(x, y);
+      mgraphics.line_to(x + width, y);
+      mgraphics.stroke();
+      return;
+    } finally {
+      mgraphics.set_dash();
+    }
+  }
+  if (typeof mgraphics.new_path === 'function') {
+    mgraphics.new_path();
+    for (var dx = x; dx < x + width; dx += 11) mgraphics.rectangle(dx, y - 0.75, 6, 1.5);
+    mgraphics.set_source_rgba(color[0], color[1], color[2], color[3]);
+    mgraphics.fill();
+    return;
+  }
+  for (var xi = x; xi < x + width; xi += 11) fillRect(xi, y - 0.75, 6, 1.5, color);
+}
+
 function drawPractice(view, s, fb, display) {
   var b = view.bounds;
   var x = b.x, y = b.y, w = b.width, h = b.height;
   var judgementY = view.judgementY;
   var keyboardY = view.keyboardY;
+  var dl = uiDegradeLevel;
 
   fillRect(x, y, w, h, C.waterfall);
   fillRect(x, judgementY, w, keyboardY - judgementY, C.passed);
   // 黑键对应列略暗（竖向暗带，压在最底层背景之上、网格/音块之下）
   var kbCols = view.keyboard;
-  for (var bci = 0; bci < kbCols.blackKeys.length; bci++) {
-    var bck = kbCols.blackKeys[bci];
-    fillRect(bck.x, y, bck.w, keyboardY - y, [0, 0, 0, 0.13]);
+  if (dl < 1) {
+    uiFillSeries(kbCols.blackKeys, [0, 0, 0, 0.13], function (key, add) {
+      add(key.x, y, key.w, keyboardY - y);
+    });
   }
 
   // 1) 网格：竖向（键列/八度）与横向（拍线/小节线）、小节号
   var verts = view.verticals;
-  for (var vi = 0; vi < verts.length; vi++) {
-    var v = verts[vi];
-    if (v.x < x - 0.5 || v.x > x + w + 0.5) continue;
-    if (v.octave) fillRect(v.x, y, 1, keyboardY - y, uiWithAlpha(C.bar, 0.62));
-    else fillRect(v.x, y, 1, keyboardY - y, uiWithAlpha(C.beat, 0.46));
-  }
+  uiFillSeries(verts, uiWithAlpha(C.bar, 0.62), function (v, add) {
+    if (v.octave && v.x >= x - 0.5 && v.x <= x + w + 0.5) add(v.x, y, 1, keyboardY - y);
+  });
+  uiFillSeries(verts, uiWithAlpha(C.beat, 0.46), function (v, add) {
+    if (!v.octave && v.x >= x - 0.5 && v.x <= x + w + 0.5) add(v.x, y, 1, keyboardY - y);
+  });
   var beats = view.beats;
   for (var bi = 0; bi < beats.length; bi++) {
     var bt = beats[bi];
@@ -2337,20 +2634,23 @@ function drawPractice(view, s, fb, display) {
     var mk = markers[mi];
     var my = Math.round(mk.y);
     var dashCol = uiWithAlpha(C.loop, mk.dim ? 0.42 : 0.9);
-    for (var dx0 = x; dx0 < x + w; dx0 += 11) {
-      fillRect(dx0, my - 0.75, 6, 1.5, dashCol);
+    if (dl >= 1) {
+      fillRect(x, my - 0.5, w, 1, dashCol);
+    } else {
+      uiLoopDashes(x, my, w, dashCol);
     }
     if (mk.showLabel) textRight('循环', x + w - 8, my - 4, 10, uiWithAlpha(C.loop, 0.92));
   }
 
   // 3) 音块：未来部分渐变、经过部分变暗；过去音无标签
   var blocks = view.blocks;
-  for (var k = 0; k < blocks.length; k++) {
+  var individual = uiDrawBatchedBlocks(blocks, dl) ? 0 : blocks.length;
+  for (var k = 0; k < individual; k++) {
     var blk = blocks[k];
     var base = uiRoleColor(blk.role);
     var alpha = blk.isPreviewCopy ? 0.42 : 0.95;
     if (blk.futureH > 0) {
-      if (blk.futureH < 5 || blk.w < 8) {
+      if (dl >= 1 || blk.futureH < 5 || blk.w < 8) {
         fillRect(blk.x, blk.futureY, blk.w, blk.futureH, uiWithAlpha(base, alpha));
       } else {
         var topC = uiWithAlpha(uiLighten(base, 0.16), alpha);
@@ -2373,13 +2673,19 @@ function drawPractice(view, s, fb, display) {
 
   // 4) 经过区阴影（压在音块之上，向键面渐隐）
   if (keyboardY - judgementY > 1) {
-    uiFillGradientV(x, judgementY, w, keyboardY - judgementY,
-      uiWithAlpha(C.passed, 0.0), uiWithAlpha(C.passed, 0.72), 8);
+    if (dl >= 1) {
+      fillRect(x, judgementY, w, keyboardY - judgementY, uiWithAlpha(C.passed, 0.38));
+    } else {
+      uiFillGradientV(x, judgementY, w, keyboardY - judgementY,
+        uiWithAlpha(C.passed, 0.0), uiWithAlpha(C.passed, 0.72), 8);
+    }
   }
 
   // 5) 判定线：1.5–2px 薄荷实线 + 上沿轻微泛光
-  for (var gi = 4; gi >= 1; gi--) {
-    fillRect(x, judgementY - 1 - gi * 2, w, 2, uiWithAlpha(C.hit, 0.035 + (4 - gi) * 0.018));
+  if (dl < 1) {
+    for (var gi = 4; gi >= 1; gi--) {
+      fillRect(x, judgementY - 1 - gi * 2, w, 2, uiWithAlpha(C.hit, 0.035 + (4 - gi) * 0.018));
+    }
   }
   fillRect(x, judgementY - 1, w, 2, C.hit);
 
@@ -2387,24 +2693,27 @@ function drawPractice(view, s, fb, display) {
   //    白键目标框必须在黑键填充之前画，且几何避让相邻黑键（见 drawWhiteKeyFrames）。
   var kb = view.keyboard;
   var ki;
-  for (ki = 0; ki < kb.whiteKeys.length; ki++) {
-    var wk = kb.whiteKeys[ki];
-    fillRect(wk.x, wk.y, wk.w, wk.h, view.liveSet[wk.pitch] ? C.live : C.whiteKey);
+  function keyFills(keys, base) {
+    uiFillSeries(keys, base, function (key, add) {
+      if (!view.liveSet[key.pitch]) add(key.x, key.y, key.w, key.h);
+    });
+    uiFillSeries(keys, C.live, function (key, add) {
+      if (view.liveSet[key.pitch]) add(key.x, key.y, key.w, key.h);
+    });
   }
-  for (ki = 0; ki < kb.whiteKeys.length; ki++) {
-    var wk2 = kb.whiteKeys[ki];
-    fillRect(wk2.x, wk2.y, 1, wk2.h, C.whiteStroke);
-    fillRect(wk2.x + 1, wk2.y + wk2.h - 4, wk2.w - 1, 4, uiWithAlpha(C.blackKey, 0.18));
+  keyFills(kb.whiteKeys, C.whiteKey);
+  uiFillSeries(kb.whiteKeys, C.whiteStroke, function (key, add) { add(key.x, key.y, 1, key.h); });
+  if (dl < 1) {
+    uiFillSeries(kb.whiteKeys, uiWithAlpha(C.blackKey, 0.18), function (key, add) {
+      add(key.x + 1, key.y + key.h - 4, key.w - 1, 4);
+    });
   }
   for (ki = 0; ki < kb.whiteKeys.length; ki++) {
     var wkFrame = kb.whiteKeys[ki];
     var wr = view.targetRoles[wkFrame.pitch];
     if (wr && wr.length) drawWhiteKeyFrames(wkFrame, wr, kb, 2, 2.5);
   }
-  for (ki = 0; ki < kb.blackKeys.length; ki++) {
-    var bk = kb.blackKeys[ki];
-    fillRect(bk.x, bk.y, bk.w, bk.h, view.liveSet[bk.pitch] ? C.live : C.blackKey);
-  }
+  keyFills(kb.blackKeys, C.blackKey);
   for (ki = 0; ki < kb.blackKeys.length; ki++) {
     var bk2 = kb.blackKeys[ki];
     uiRoundFill(bk2.x + 2, bk2.y, bk2.w - 4, bk2.h - 5,
@@ -2430,14 +2739,22 @@ function drawPractice(view, s, fb, display) {
   for (var hk = 0; hk < blocks.length; hk++) {
     var hb = blocks[hk];
     if (hb.sustain && hb.futureH > 2) {
-      uiFillGradientV(hb.x + 1, hb.futureY + 1, hb.w - 2, hb.futureH - 2,
-        [1, 1, 1, 0.24], [1, 1, 1, 0.03], 4);
+      if (dl >= 1) {
+        fillRect(hb.x + 1, hb.futureY + 1, hb.w - 2, hb.futureH - 2, [1, 1, 1, 0.10]);
+      } else {
+        uiFillGradientV(hb.x + 1, hb.futureY + 1, hb.w - 2, hb.futureH - 2,
+          [1, 1, 1, 0.24], [1, 1, 1, 0.03], 4);
+      }
       strokeRect(hb.x + 0.75, hb.futureY + 0.75, hb.w - 1.5, hb.futureH - 1.5, [1, 1, 1, 0.94], 1.5);
     }
     if (hb.trailAlpha > 0) {
       var rc = uiRoleColor(hb.role);
-      uiFillGradientV(hb.x, hb.y, hb.w, hb.h,
-        uiWithAlpha(rc, 0.34 * hb.trailAlpha), uiWithAlpha(rc, 0.06 * hb.trailAlpha), 4);
+      if (dl >= 1) {
+        fillRect(hb.x, hb.y, hb.w, hb.h, uiWithAlpha(rc, 0.18 * hb.trailAlpha));
+      } else {
+        uiFillGradientV(hb.x, hb.y, hb.w, hb.h,
+          uiWithAlpha(rc, 0.34 * hb.trailAlpha), uiWithAlpha(rc, 0.06 * hb.trailAlpha), 4);
+      }
       strokeRect(hb.x + 0.5, hb.y + 0.5, hb.w - 1, Math.max(0.5, hb.h - 1),
         uiWithAlpha(uiLighten(rc, 0.5), 0.75 * hb.trailAlpha), 1.5);
     }
@@ -2471,7 +2788,8 @@ function drawPractice(view, s, fb, display) {
       var kind = sym.kind;
       var col = kind === 'hit' ? C.hit : (kind === 'early' ? C.early : C.late);
       // 深色衬底
-      uiDisc(cx, cy, 10.5, [0.04, 0.06, 0.08, 0.72 * op]);
+      if (dl >= 2) fillRect(cx - 9, cy - 9, 18, 18, [0.04, 0.06, 0.08, 0.72 * op]);
+      else uiDisc(cx, cy, 10.5, [0.04, 0.06, 0.08, 0.72 * op]);
       if (kind === 'hit') {
         uiDiamond(cx, cy, 5.5, uiWithAlpha(col, op));
         uiDiamond(cx, cy, 2, [1, 1, 1, 0.88 * op]);
@@ -2482,11 +2800,11 @@ function drawPractice(view, s, fb, display) {
         uiChevron(cx, cy + 5.5, 12, 5, false, uiWithAlpha(col, op), 2.2);
         uiChevron(cx, cy - 1.5, 12, 5, false, uiWithAlpha(col, op), 2.2);
       }
-      if (sym.flash > 0) {
+      if (sym.flash > 0 && dl < 2) {
         uiDisc(cx, judgementY, kind === 'hit' ? 7 : 4.5, uiWithAlpha(col, 0.58 * sym.flash));
         uiDiamond(cx, judgementY, kind === 'hit' ? 3 : 2, [1, 1, 1, 0.82 * sym.flash]);
       }
-      if (sym.ring) {
+      if (sym.ring && dl < 2) {
         uiRing(cx, judgementY, sym.ring.radius, 2, uiWithAlpha(C.hit, sym.ring.alpha));
       }
     }
@@ -2593,7 +2911,131 @@ function notifydeleted() {
   uiSizeTask = null;
 }
 
+/*
+ * 记录一次真实 paint 的耗时与相邻帧间隔，决定是否降级视觉装饰。
+ * - 只有播放中的连续帧才用帧间隔判断（停播/重开/长间隔不计入）。
+ * - 连续 4 个慢帧才升级（bad → 2 级，否则 1 级）；降级后连续 40 个快帧才逐档恢复，
+ *   升级/恢复都只向核心发一条 uiPerf，不产生周期消息。
+ * - 降级级别通过 uiDegradeLevel 暴露给绘制函数与测试。
+ */
+function uiRecordPaint(startedAt, durationMs) {
+  var p = uiPerf;
+  p.paints++;
+  var now = startedAt;
+  var playing = !!(snap && snap.playing);
+  // 帧间隔只在连续播放帧之间统计：停播/重新起播、非播放帧以及 >500ms 的重开间断
+  // 都不参与，避免把暂停间隔或后台返回误判成播放帧变慢。
+  if (playing) {
+    if (p.lastPaintAt !== null && now > p.lastPaintAt) {
+      var gap = now - p.lastPaintAt;
+      if (gap > 0 && gap <= 500) {
+        if (!settingsOpen) {
+          p.playFrames++;
+          if (gap > 25) p.over25++;
+          if (gap > 50) p.slowIntervals++;
+          if (gap > p.maxIntervalMs) p.maxIntervalMs = gap;
+        }
+        p.lastIntervalMs = gap;
+        p.intervalEwma = p.intervalEwma > 0 ? p.intervalEwma * 0.85 + gap * 0.15 : gap;
+      } else {
+        p.intervalEwma = 0;
+        p.lastIntervalMs = 0;
+      }
+    }
+    p.lastPaintAt = now;
+  } else {
+    p.lastPaintAt = null;
+    p.intervalEwma = 0;
+    p.lastIntervalMs = 0;
+  }
+  if (durationMs >= 0 && durationMs < 500) {
+    p.lastPaintMs = durationMs;
+    if (durationMs > p.maxPaintMs) p.maxPaintMs = durationMs;
+    p.paintEwma = p.paintEwma > 0 ? p.paintEwma * 0.8 + durationMs * 0.2 : durationMs;
+    var curLevel = p.degrade;
+    var lp = p.levelPaintMs[curLevel];
+    p.levelPaintMs[curLevel] = lp > 0 ? lp * 0.8 + durationMs * 0.2 : durationMs;
+    if (durationMs > UI_PAINT_WARN_MS) p.levelRawSlowFrames[curLevel]++;
+  }
+  var before = p.degrade;
+  var paintSlow = p.paintEwma > UI_PAINT_WARN_MS;
+  var paintBad = p.paintEwma > UI_PAINT_BAD_MS;
+  if (p.degrade === 0) {
+    // 正常档：播放帧间隔与 paint 耗时任一持续变慢即进入降级。
+    var slow = paintSlow || (playing && p.intervalEwma > UI_INTERVAL_WARN_MS);
+    var bad = paintBad || (playing && p.intervalEwma > UI_INTERVAL_BAD_MS);
+    if (slow) { p.slowStreak++; p.fastStreak = 0; } else { p.slowStreak = 0; p.fastStreak = 0; }
+    var target = bad ? 2 : (slow ? 1 : 0);
+    if (target > 0 && p.slowStreak >= 4) p.degrade = target;
+  } else {
+    // 已在降级：此时更长的帧间隔来自核心按本窗口报告主动降帧，不能再当作“仍然太慢”的证据
+    // （否则 20/33ms 的送帧节奏会让恢复条件永远不成立）。升级与恢复只看 paint 自身耗时。
+    if (paintSlow) { p.slowStreak++; p.fastStreak = 0; } else { p.fastStreak++; p.slowStreak = 0; }
+    var fastPaint = p.paintEwma < UI_FAST_PAINT_MS;
+    // 用本档实测耗时 × 先前学到的档位倍率估计上一档开销；预计回到上一档仍超 WARN
+    // 就不恢复，消除稳定负载下 0↔1 的周期性试探（负载变轻时该估计随实测一起下降）。
+    var nominalFactor = p.degrade === 1 ? UI_RECOVER_FACTOR_1 : UI_RECOVER_FACTOR_2;
+    if (p.paintFactor[p.degrade] > nominalFactor
+        && p.fastStreak >= UI_RECOVER_RECHECK_FRAMES) {
+      // 保守倍率只应阻止“确实持续慢”的恢复；长时间稳定快帧后回到名义倍率再试，
+      // 避免一次旧负载留下的 2.2 倍率永久卡住后来变轻的负载。
+      p.paintFactor[p.degrade] = nominalFactor;
+      p.fastStreak = 0;
+    }
+    var predictedHigher = p.levelPaintMs[p.degrade] * p.paintFactor[p.degrade];
+    var recoverPaintOk = p.levelPaintMs[p.degrade] <= 0 || predictedHigher < UI_PAINT_WARN_MS;
+    var canTryRecover = p.paints > p.recoveryBackoffUntil[p.degrade];
+    var canRecover = p.fastStreak >= UI_RECOVER_FRAMES && fastPaint && recoverPaintOk && canTryRecover;
+    // 帧间隔包含上一帧 paint 自身耗时；恢复时单独检查送帧节奏（interval - 本档 paint），
+    // 否则 20/33 ms 核心送帧叠加正常 paint 后会超过 23/36 ms 的恢复上限，形成死锁。
+    var cadenceEwma = p.intervalEwma - Math.max(0, p.levelPaintMs[p.degrade]);
+    if (cadenceEwma < 0) cadenceEwma = 0;
+    if (p.degrade === 1 && paintBad && p.slowStreak >= 4) {
+      p.degrade = 2;
+    } else if (p.degrade === 2 && canRecover && (!playing || cadenceEwma <= UI_RECOVER_MAX_INTERVAL_2)) {
+      p.recoveryGuardUntil[2] = p.paints + UI_RECOVER_GUARD_FRAMES;
+      p.degrade = 1; // 先降一档；若 1 级仍快则再回 0（避免 2→0→2 振荡）
+    } else if (p.degrade === 1 && canRecover && (!playing || cadenceEwma <= UI_RECOVER_MAX_INTERVAL_1)) {
+      // 只有实际帧间隔也回到 1 级自身节奏附近才回 0：若宿主/外部仍持续以 25/30ms 出帧，
+      // 留在 1 级而不是 0↔1 反复切换。
+      p.recoveryGuardUntil[1] = p.paints + UI_RECOVER_GUARD_FRAMES;
+      p.degrade = 0;
+      p.recoveries++;
+    }
+  }
+  if (p.degrade !== before) {
+    uiDegradeLevel = p.degrade;
+    if (p.degrade > 0) p.downgrades++;
+    if (p.degrade > before && p.paints <= p.recoveryGuardUntil[p.degrade]) {
+      var prevLevel = before;
+      if (p.levelRawSlowFrames[prevLevel] >= UI_RAW_SLOW_FRAMES) {
+        // 恢复后连续多个原始慢帧（非 EWMA 尾迹）说明该档确实仍慢：按实测比值
+        // 抬高倍率，避免稳定慢负载周期恢复；之后仍会按长快帧窗口重估。
+        var nominal = p.degrade === 1 ? UI_RECOVER_FACTOR_1 : UI_RECOVER_FACTOR_2;
+        var measured = (p.levelPaintMs[p.degrade] > 0 && p.levelPaintMs[prevLevel] > 0)
+          ? p.levelPaintMs[prevLevel] / p.levelPaintMs[p.degrade] : UI_FACTOR_MAX;
+        if (!isFinite(measured)) measured = UI_FACTOR_MAX;
+        if (measured < nominal) measured = nominal;
+        if (measured > UI_FACTOR_MAX) measured = UI_FACTOR_MAX;
+        p.paintFactor[p.degrade] = Math.max(p.paintFactor[p.degrade], measured);
+        p.recoveryGuardUntil[p.degrade] = 0;
+      } else {
+        // 恢复后保护窗内只有少数原始慢帧：这是新的瞬时尖峰，不把倍率永久抬高；
+        // 先退避一段时间再重试，避免连续卡顿导致的反复试探。
+        p.recoveryBackoffUntil[p.degrade] = p.paints + UI_RECOVER_BACKOFF_FRAMES;
+        p.recoveryGuardUntil[p.degrade] = 0;
+      }
+    }
+    p.levelRawSlowFrames[p.degrade] = 0;
+    p.slowStreak = 0;
+    p.fastStreak = 0;
+    uiEmit(['uiPerf', p.degrade, Math.round(p.paintEwma * 10) / 10, Math.round(p.intervalEwma * 10) / 10]);
+  }
+}
+
 function paint() {
+  uiFontSize = null;
+  var paintStartedAt = uiNow();
   var size = mgraphics.size;
   var W = Number(size && size[0]) || 0;
   var H = Number(size && size[1]) || 0;
@@ -2615,6 +3057,7 @@ function paint() {
     uiScale = 1;
     uiPaintContent(W, H);
   }
+  uiRecordPaint(paintStartedAt, uiNow() - paintStartedAt);
 }
 
 function uiPaintContent(W, H) {
@@ -2656,6 +3099,7 @@ function uiPaintContent(W, H) {
           keyboardSize: s.keyboardSize,
           currentBeat: display.beat, previewBeats: s.previewBeats, beatsPerBar: s.beatsPerBar,
           occurrences: winData ? winData.occurrences : [],
+          preparedWindow: winData ? winData.prepared : null,
           loopActive: winData ? winData.loopActive : false,
           loopMarkers: winData ? winData.loopMarkers : [],
           livePitches: s.livePitches,

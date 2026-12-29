@@ -654,12 +654,12 @@ var SS = (function () {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
   ];
 
-  function rotr(x, n) {
-    return (x >>> n) | (x << (32 - n));
-  }
+  // 复用 64 字消息表，避免每个 64 字节块都分配/回收一次数组。
+  var SHA256_W = new Array(64);
 
   function sha256Compress(H, block) {
-    var w = new Array(64);
+    var w = SHA256_W;
+    var K = SHA256_K;
     var i;
     for (i = 0; i < 16; i++) {
       w[i] = (block[i * 4] << 24) | (block[i * 4 + 1] << 16) | (block[i * 4 + 2] << 8) | block[i * 4 + 3];
@@ -667,17 +667,17 @@ var SS = (function () {
     for (i = 16; i < 64; i++) {
       var x = w[i - 15];
       var y = w[i - 2];
-      var s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
-      var s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
+      var s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      var s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
     }
     var a = H[0], b = H[1], c = H[2], d = H[3];
     var e = H[4], f = H[5], g = H[6], h = H[7];
     for (i = 0; i < 64; i++) {
-      var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      var S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       var ch = (e & f) ^ (~e & g);
-      var t1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
-      var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      var t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+      var S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       var maj = (a & b) ^ (a & c) ^ (b & c);
       var t2 = (S0 + maj) | 0;
       h = g;
@@ -709,56 +709,70 @@ var SS = (function () {
     var block = new Array(64);
     var blockLen = 0;
     var totalBytes = 0;
-
-    function feed(byte) {
-      block[blockLen++] = byte & 0xff;
-      totalBytes++;
-      if (blockLen === 64) {
-        sha256Compress(H, block);
-        blockLen = 0;
-      }
-    }
-
+    var compress = sha256Compress;
     var len = str.length;
     var i;
     for (i = 0; i < len; i++) {
       var code = str.charCodeAt(i);
       if (code < 0x80) {
-        feed(code);
-      } else if (code < 0x800) {
-        feed(0xc0 | (code >> 6));
-        feed(0x80 | (code & 0x3f));
+        // 指纹串几乎全为 ASCII：直接按 64 字节块填表，避免逐字节函数调用。
+        block[blockLen++] = code;
+        totalBytes++;
+        if (blockLen === 64) { compress(H, block); blockLen = 0; }
+        continue;
+      }
+      var nbytes = 0;
+      var b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+      if (code < 0x800) {
+        nbytes = 2;
+        b0 = 0xc0 | (code >> 6);
+        b1 = 0x80 | (code & 0x3f);
       } else if (code >= 0xd800 && code <= 0xdbff) {
-        if (i + 1 < len) {
-          var low = str.charCodeAt(i + 1);
-          if (low >= 0xdc00 && low <= 0xdfff) {
-            var cp = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-            feed(0xf0 | (cp >> 18));
-            feed(0x80 | ((cp >> 12) & 0x3f));
-            feed(0x80 | ((cp >> 6) & 0x3f));
-            feed(0x80 | (cp & 0x3f));
-            i++;
-            continue;
-          }
+        var low = i + 1 < len ? str.charCodeAt(i + 1) : 0;
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          var cp = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+          nbytes = 4;
+          b0 = 0xf0 | (cp >> 18);
+          b1 = 0x80 | ((cp >> 12) & 0x3f);
+          b2 = 0x80 | ((cp >> 6) & 0x3f);
+          b3 = 0x80 | (cp & 0x3f);
+          i++;
+        } else {
+          nbytes = 3;
+          b0 = 0xef; b1 = 0xbf; b2 = 0xbd;
         }
-        feed(0xef);
-        feed(0xbf);
-        feed(0xbd);
       } else if (code >= 0xdc00 && code <= 0xdfff) {
-        feed(0xef);
-        feed(0xbf);
-        feed(0xbd);
+        nbytes = 3;
+        b0 = 0xef; b1 = 0xbf; b2 = 0xbd;
       } else {
-        feed(0xe0 | (code >> 12));
-        feed(0x80 | ((code >> 6) & 0x3f));
-        feed(0x80 | (code & 0x3f));
+        nbytes = 3;
+        b0 = 0xe0 | (code >> 12);
+        b1 = 0x80 | ((code >> 6) & 0x3f);
+        b2 = 0x80 | (code & 0x3f);
+      }
+      block[blockLen++] = b0; totalBytes++;
+      if (blockLen === 64) { compress(H, block); blockLen = 0; }
+      block[blockLen++] = b1; totalBytes++;
+      if (blockLen === 64) { compress(H, block); blockLen = 0; }
+      if (nbytes >= 3) {
+        block[blockLen++] = b2; totalBytes++;
+        if (blockLen === 64) { compress(H, block); blockLen = 0; }
+      }
+      if (nbytes === 4) {
+        block[blockLen++] = b3; totalBytes++;
+        if (blockLen === 64) { compress(H, block); blockLen = 0; }
       }
     }
 
     var bitHi = Math.floor(totalBytes / 0x20000000);
     var bitLo = (totalBytes * 8) >>> 0;
-    feed(0x80);
-    while (blockLen !== 56) feed(0);
+    block[blockLen++] = 0x80;
+    totalBytes++;
+    if (blockLen === 64) { compress(H, block); blockLen = 0; }
+    while (blockLen !== 56) {
+      block[blockLen++] = 0;
+      if (blockLen === 64) { compress(H, block); blockLen = 0; }
+    }
     block[56] = (bitHi >>> 24) & 0xff;
     block[57] = (bitHi >>> 16) & 0xff;
     block[58] = (bitHi >>> 8) & 0xff;
@@ -782,56 +796,6 @@ var SS = (function () {
   // 轨道结构指纹
   // ---------------------------------------------------------------------------
 
-  function canonNum(v, fallback) {
-    var raw = Array.isArray(v) ? v[0] : v;
-    if (raw === undefined || raw === null || raw === '') raw = fallback;
-    if (raw === undefined || raw === null) return '~';
-    var n = Number(raw);
-    if (!isFinite(n)) return '~';
-    n = Math.round(n * 1000000) / 1000000;
-    if (n === 0) n = 0; // -0 → 0
-    return String(n);
-  }
-
-  function canonFlag(v) {
-    return truthy(v) ? '1' : '0';
-  }
-
-  function canonNote(n) {
-    if (!n || typeof n !== 'object') return '~';
-    return [
-      canonNum(n.pitch),
-      canonNum(n.start_time !== undefined ? n.start_time : n.startTime),
-      canonNum(n.duration),
-      canonNum(n.velocity, 100),
-      canonFlag(n.mute !== undefined ? n.mute : n.muted),
-      canonNum(n.probability, 1),
-      canonNum(n.velocity_deviation, 0),
-      canonNum(n.release_velocity, 64),
-    ].join(',');
-  }
-
-  function canonClip(c) {
-    var meta = [
-      canonFlag(c.muted),
-      canonNum(c.start_time, 0),
-      canonNum(c.end_time, 0),
-      canonNum(c.start_marker, 0),
-      canonNum(c.end_marker, 0),
-      canonFlag(c.looping),
-      canonNum(c.loop_start, 0),
-      canonNum(c.loop_end, 0),
-    ].join(',');
-    var notes = Array.isArray(c.notes) ? c.notes : [];
-    var list = [];
-    for (var i = 0; i < notes.length; i++) {
-      if (!notes[i]) continue;
-      list.push(canonNote(notes[i]));
-    }
-    list.sort();
-    return meta + '|' + list.join(';');
-  }
-
   /*
    * 生成轨道结构指纹：'fp1-' + SHA-256 前 128 位十六进制；空轨 / 非 MIDI 轨 / 无音符返回 ''。
    * 只读取 clips（MIDI 片段）的元数据与 notes 规范内容；轨名、轨序、track.key、
@@ -841,18 +805,56 @@ var SS = (function () {
   function fingerprintTrack(track) {
     if (!track || typeof track !== 'object') return '';
     var clips = track.clips;
-    if (!Array.isArray(clips) || !clips.length) return '';
+    var isArr = Array.isArray;
+    var isf = isFinite;
+    var num = Number;
+    var rnd = Math.round;
+    var str = String;
+    if (!isArr(clips) || !clips.length) return '';
+    // 指纹在每次结构/内容变化时同步重算；Max 包脚本的全局函数查找很慢，
+    // 所以把规范化和哈希放在局部闭包，保持旧规范串与 SHA-256 输出逐字节一致。
+    function cnum(v, fb) {
+      var raw = isArr(v) ? v[0] : v;
+      if (raw === undefined || raw === null || raw === '') raw = fb;
+      if (raw === undefined || raw === null) return '~';
+      var n = num(raw);
+      if (!isf(n)) return '~';
+      n = rnd(n * 1000000) / 1000000;
+      if (n === 0) n = 0;
+      return str(n);
+    }
+    function cflag(v) {
+      if (isArr(v)) v = v[0];
+      return (v === true || v === 1 || v === '1' || v === 'true') ? '1' : '0';
+    }
+    function cnote(n) {
+      if (!n || typeof n !== 'object') return '~';
+      var startRaw = n.start_time !== undefined ? n.start_time : n.startTime;
+      return cnum(n.pitch, undefined) + ',' + cnum(startRaw, undefined) + ',' +
+        cnum(n.duration, undefined) + ',' + cnum(n.velocity, 100) + ',' +
+        cflag(n.mute !== undefined ? n.mute : n.muted) + ',' +
+        cnum(n.probability, 1) + ',' + cnum(n.velocity_deviation, 0) + ',' +
+        cnum(n.release_velocity, 64);
+    }
     var canon = [];
     var noteCount = 0;
     for (var i = 0; i < clips.length; i++) {
       var c = clips[i];
       if (!c || typeof c !== 'object') continue;
-      if (!truthy(c.is_midi_clip)) continue;
-      var notes = Array.isArray(c.notes) ? c.notes : [];
+      if (cflag(c.is_midi_clip) !== '1') continue;
+      var notes = isArr(c.notes) ? c.notes : [];
+      var list = [];
       for (var j = 0; j < notes.length; j++) {
-        if (notes[j]) noteCount++;
+        if (notes[j]) {
+          noteCount++;
+          list.push(cnote(notes[j]));
+        }
       }
-      canon.push(canonClip(c));
+      list.sort();
+      var meta = cflag(c.muted) + ',' + cnum(c.start_time, 0) + ',' + cnum(c.end_time, 0) + ',' +
+        cnum(c.start_marker, 0) + ',' + cnum(c.end_marker, 0) + ',' + cflag(c.looping) + ',' +
+        cnum(c.loop_start, 0) + ',' + cnum(c.loop_end, 0);
+      canon.push(meta + '|' + list.join(';'));
     }
     if (!canon.length || noteCount === 0) return '';
     canon.sort();
@@ -979,6 +981,10 @@ var SS = (function () {
     var lastTracks = [];
     var infoByKey = {};
     var trackKeys = [];
+    // 已计算过的轨道结构指纹：ScoreSync 快照带非枚举 _fpKey（只由指纹输入决定）。
+    // 大量编辑时只重算被改轨，未改轨直接命中；上限防止长期会话积累旧内容。
+    var fpCache = {};
+    var fpCacheCount = 0;
     var applied = {};
     var pending = [];
 
@@ -1165,12 +1171,27 @@ var SS = (function () {
         if (!t || typeof t !== 'object') continue;
         var key = (t.key !== undefined && t.key !== null) ? String(t.key) : ('idx-' + i);
         if (hasOwn(infoByKey, '$' + key)) continue;
+        var fp = '';
+        var fpk = (t._fpKey !== undefined && t._fpKey !== null) ? '$' + String(t._fpKey) : '';
+        if (fpk && hasOwn(fpCache, fpk)) {
+          fp = fpCache[fpk];
+        } else {
+          fp = fingerprintTrack(t);
+          if (fpk) {
+            if (fpCacheCount >= 128) {
+              fpCache = {};
+              fpCacheCount = 0;
+            }
+            fpCache[fpk] = fp;
+            fpCacheCount++;
+          }
+        }
         var info = {
           key: key,
           index: t.index !== undefined ? t.index : i,
           name: (t.name !== undefined && t.name !== null) ? String(t.name) : '',
           isPlayingTrack: truthy(t.isPlayingTrack),
-          fingerprint: fingerprintTrack(t),
+          fingerprint: fp,
         };
         infoByKey['$' + key] = info;
         trackKeys.push(key);
@@ -1365,27 +1386,134 @@ function truthy(v) {
   return v === true || v === 1 || v === '1';
 }
 
+function compareTargetOrder(a, b) {
+  if (a.onsetBeat !== b.onsetBeat) return a.onsetBeat - b.onsetBeat;
+  if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+  return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+}
+
+function emptyDelta() {
+  return {
+    clipsConsidered: 0, clipsMuted: 0, clipsNonMidi: 0, clipsInvalid: 0, clipsEmpty: 0,
+    notesConsidered: 0, notesMuted: 0, notesInvalid: 0, targets: 0,
+    byPitch: [], byRole: { left: 0, right: 0, unsplit: 0 },
+  };
+}
+
+// 片段缓存内单个音符的目标只由这些字段、片段元数据与遍历序号决定。
+function sameNoteForTargets(a, b) {
+  if (a === b && !a) return true;
+  if (!a || !b) return false;
+  var fields = ['pitch', 'start_time', 'duration', 'velocity', 'mute', 'note_id', 'id'];
+  for (var i = 0; i < fields.length; i++) {
+    var av = a[fields[i]];
+    var bv = b[fields[i]];
+    if (av === bv) {
+      // 对象型 note_id（如带 toString 的对象）可能原地改值；无法证明未变时重建该音符。
+      if (av !== null && (typeof av === 'object' || typeof av === 'function')) return false;
+    } else if (!(av !== av && bv !== bv)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /*
  * 计算单个 Arrangement clip 的可见目标出现（已展开片段循环、裁切与静音过滤）。
  * 不修改传入的 clip/notes。
  */
-function unfoldClip(clip, ctx, outTargets, stats) {
+/*
+ * 向 outTargets 生成一个音符的目标。返回 0=假值跳过、1=有效、2=静音、3=非法。
+ * 供全量展开与按音符增量重建复用，避免两处语义漂移。
+ */
+function emitNoteTargets(note, ni, start, passes, ctx, outTargets, stats) {
+  if (!note) return 0;
+  var isf = isFinite;
+  var num = Number;
+  var mround = Math.round;
+  var mmin = Math.min;
+  var mmax = Math.max;
+  var str = String;
+  stats.notesConsidered++;
+  var nmute = note.mute;
+  if (nmute === true || nmute === 1 || nmute === '1') {
+    stats.notesMuted++;
+    return 2;
+  }
+  var pitch = num(note.pitch);
+  var noteStart = num(note.start_time);
+  var duration = num(note.duration);
+  if (!isf(pitch) || !isf(noteStart) || !isf(duration)) {
+    stats.notesInvalid++;
+    return 3;
+  }
+  if (pitch < 0 || pitch > 127 || duration <= SCORE_EPS) {
+    stats.notesInvalid++;
+    return 3;
+  }
+  pitch = mround(pitch);
+  var velRaw = num(note.velocity);
+  var velocity = isf(velRaw) ? mmax(1, mmin(127, mround(velRaw))) : 100;
+  var noteKey = (note.note_id !== undefined && note.note_id !== null)
+    ? str(note.note_id)
+    : ((note.id !== undefined && note.id !== null) ? str(note.id) : str(ni));
+
+  for (var pi = 0; pi < passes.length; pi++) {
+    var pass = passes[pi];
+    var passLen = pass.e1 - pass.e0;
+    var local = noteStart - pass.clipStart;
+    // 只在本次回放覆盖的片段内起音的目标会触发（[clipStart, clipStart+passLen)）
+    if (local < -SCORE_EPS || local >= passLen - SCORE_EPS) continue;
+    var endLocal = mmin(local + duration, passLen);
+    if (endLocal <= local + SCORE_EPS) continue;
+    var onsetBeat = start + pass.e0 + local;
+    var endBeat = start + pass.e0 + endLocal;
+    var id = ctx.trackKey + '/' + ctx.clipKey + '/' + noteKey + '/' + pi;
+    outTargets.push({
+      id: id,
+      role: ctx.role,
+      trackKey: ctx.trackKey,
+      trackIndex: ctx.trackIndex,
+      trackName: ctx.trackName,
+      clipKey: ctx.clipKey,
+      noteId: noteKey,
+      passIndex: pi,
+      pitch: pitch,
+      velocity: velocity,
+      onsetBeat: onsetBeat,
+      endBeat: endBeat,
+      duration: endBeat - onsetBeat,
+    });
+    stats.targets++;
+    stats.byRole[ctx.role]++;
+    stats.byPitch[pitch] = (stats.byPitch[pitch] || 0) + 1;
+  }
+  return 1;
+}
+
+function unfoldClip(clip, ctx, outTargets, stats, cacheOut) {
+  var isf = isFinite;
+  var num = Number;
+  var mround = Math.round;
+  var mmin = Math.min;
+  var mmax = Math.max;
+  var str = String;
   if (!stats.byPitch) stats.byPitch = [];
   if (!clip) return;
   if (clip.is_midi_clip === 0 || clip.is_midi_clip === false) {
     stats.clipsNonMidi++;
     return;
   }
-  if (truthy(clip.muted)) {
+  if (clip.muted === true || clip.muted === 1 || clip.muted === '1') {
     stats.clipsMuted++;
     return;
   }
 
-  var start = numOrNaN(clip.start_time);
-  var end = numOrNaN(clip.end_time);
-  var startMarker = numOrNaN(clip.start_marker);
-  var endMarker = numOrNaN(clip.end_marker);
-  if (!isFinite(start) || !isFinite(end) || !isFinite(startMarker) || !isFinite(endMarker)) {
+  var start = num(clip.start_time);
+  var end = num(clip.end_time);
+  var startMarker = num(clip.start_marker);
+  var endMarker = num(clip.end_marker);
+  if (!isf(start) || !isf(end) || !isf(startMarker) || !isf(endMarker)) {
     stats.clipsInvalid++;
     return;
   }
@@ -1396,10 +1524,10 @@ function unfoldClip(clip, ctx, outTargets, stats) {
     return;
   }
 
-  var looping = truthy(clip.looping);
-  var loopStart = numOrNaN(clip.loop_start);
-  var loopEnd = numOrNaN(clip.loop_end);
-  var validLoop = looping && isFinite(loopStart) && isFinite(loopEnd)
+  var looping = clip.looping === true || clip.looping === 1 || clip.looping === '1';
+  var loopStart = num(clip.loop_start);
+  var loopEnd = num(clip.loop_end);
+  var validLoop = looping && isf(loopStart) && isf(loopEnd)
     && loopEnd - loopStart > SCORE_EPS
     && loopEnd - startMarker > SCORE_EPS;
 
@@ -1434,63 +1562,86 @@ function unfoldClip(clip, ctx, outTargets, stats) {
 
   var notes = clip.notes || [];
   stats.clipsConsidered++;
+  if (cacheOut) {
+    cacheOut.start = start;
+    cacheOut.passes = passes;
+    cacheOut.groupOffsets = new Uint32Array(notes.length + 1);
+    cacheOut.noteStatus = new Uint8Array(notes.length);
+    cacheOut.groupedTargets = [];
+  }
   for (var ni = 0; ni < notes.length; ni++) {
-    var note = notes[ni];
-    if (!note) continue;
-    stats.notesConsidered++;
-    if (truthy(note.mute)) {
-      stats.notesMuted++;
-      continue;
-    }
-    var pitch = numOrNaN(note.pitch);
-    var noteStart = numOrNaN(note.start_time);
-    var duration = numOrNaN(note.duration);
-    if (!isFinite(pitch) || !isFinite(noteStart) || !isFinite(duration)) {
-      stats.notesInvalid++;
-      continue;
-    }
-    if (pitch < 0 || pitch > 127 || duration <= SCORE_EPS) {
-      stats.notesInvalid++;
-      continue;
-    }
-    pitch = Math.round(pitch);
-    var velRaw = numOrNaN(note.velocity);
-    var velocity = isFinite(velRaw) ? Math.max(1, Math.min(127, Math.round(velRaw))) : 100;
-    var noteKey = (note.note_id !== undefined && note.note_id !== null)
-      ? String(note.note_id)
-      : ((note.id !== undefined && note.id !== null) ? String(note.id) : String(ni));
-
-    for (var pi = 0; pi < passes.length; pi++) {
-      var pass = passes[pi];
-      var passLen = pass.e1 - pass.e0;
-      var local = noteStart - pass.clipStart;
-      // 只在本次回放覆盖的片段内起音的目标会触发（[clipStart, clipStart+passLen)）
-      if (local < -SCORE_EPS || local >= passLen - SCORE_EPS) continue;
-      var endLocal = Math.min(local + duration, passLen);
-      if (endLocal <= local + SCORE_EPS) continue;
-      var onsetBeat = start + pass.e0 + local;
-      var endBeat = start + pass.e0 + endLocal;
-      var id = ctx.trackKey + '/' + ctx.clipKey + '/' + noteKey + '/' + pi;
-      var target = {
-        id: id,
-        role: ctx.role,
-        trackIndex: ctx.trackIndex,
-        trackName: ctx.trackName,
-        clipKey: ctx.clipKey,
-        noteId: noteKey,
-        passIndex: pi,
-        pitch: pitch,
-        velocity: velocity,
-        onsetBeat: onsetBeat,
-        endBeat: endBeat,
-        duration: endBeat - onsetBeat,
-      };
-      outTargets.push(target);
-      stats.targets++;
-      stats.byRole[ctx.role]++;
-      stats.byPitch[pitch] = (stats.byPitch[pitch] || 0) + 1;
+    var before = outTargets.length;
+    var status = emitNoteTargets(notes[ni], ni, start, passes, ctx, outTargets, stats);
+    if (cacheOut) {
+      cacheOut.noteStatus[ni] = status;
+      for (var gi = before; gi < outTargets.length; gi++) cacheOut.groupedTargets.push(outTargets[gi]);
+      cacheOut.groupOffsets[ni + 1] = cacheOut.groupedTargets.length;
     }
   }
+}
+
+/*
+ * 同一片段元数据/角色/顺序不变、音符数组等长时，只重建真正变化的音符：
+ * 未变音符复用原目标对象，避免单音编辑重建整段 25k 目标造成调度前额外阻塞。
+ * 任何结构不匹配都返回 null，由调用方退回完整 unfoldClip（不改变正确性边界）。
+ */
+function patchClipTargets(clip, ent, ctx) {
+  var notes = clip.notes || [];
+  var oldNotes = ent.notes;
+  if (!Array.isArray(notes) || !oldNotes || notes.length !== oldNotes.length) return null;
+  if (!ent.delta || !ent.passes || !ent.groupOffsets || !ent.groupedTargets || !ent.noteStatus) return null;
+  if (ent.groupOffsets.length !== notes.length + 1 || ent.noteStatus.length !== notes.length) return null;
+
+  var grouped = [];
+  var offsets = new Uint32Array(notes.length + 1);
+  var statuses = new Uint8Array(notes.length);
+  var tempStats = {
+    notesConsidered: 0, notesMuted: 0, notesInvalid: 0, targets: 0,
+    byPitch: [], byRole: { left: 0, right: 0, unsplit: 0 },
+  };
+  for (var i = 0; i < notes.length; i++) {
+    if (sameNoteForTargets(oldNotes[i], notes[i])) {
+      var from = ent.groupOffsets[i];
+      var to = ent.groupOffsets[i + 1];
+      for (var j = from; j < to; j++) grouped.push(ent.groupedTargets[j]);
+      statuses[i] = ent.noteStatus[i];
+    } else {
+      statuses[i] = emitNoteTargets(notes[i], i, ent.start, ent.passes, ctx, grouped, tempStats);
+    }
+    offsets[i + 1] = grouped.length;
+  }
+
+  var delta = emptyDelta();
+  delta.clipsConsidered = ent.delta.clipsConsidered;
+  delta.clipsMuted = ent.delta.clipsMuted;
+  delta.clipsNonMidi = ent.delta.clipsNonMidi;
+  delta.clipsInvalid = ent.delta.clipsInvalid;
+  delta.clipsEmpty = ent.delta.clipsEmpty;
+  for (var k = 0; k < notes.length; k++) {
+    var status = statuses[k];
+    if (status === 0) continue;
+    delta.notesConsidered++;
+    if (status === 2) { delta.notesMuted++; continue; }
+    if (status === 3) { delta.notesInvalid++; continue; }
+    var count = offsets[k + 1] - offsets[k];
+    if (count > 0) {
+      var first = grouped[offsets[k]];
+      delta.targets += count;
+      delta.byRole[ctx.role] += count;
+      delta.byPitch[first.pitch] = (delta.byPitch[first.pitch] || 0) + count;
+    }
+  }
+  var part = grouped.slice();
+  part.sort(compareTargetOrder);
+  return {
+    targets: part,
+    delta: delta,
+    start: ent.start,
+    passes: ent.passes,
+    groupOffsets: offsets,
+    noteStatus: statuses,
+    groupedTargets: grouped,
+  };
 }
 
 /*
@@ -1498,10 +1649,14 @@ function unfoldClip(clip, ctx, outTargets, stats) {
  * snapshot: { tracks: [ { index, name, key?, role, isPlayingTrack?, clips: [...] } ] }
  * 返回 { targets, counts, issues }
  */
-function buildArrangementTargets(snapshot, settings) {
+function buildArrangementTargets(snapshot, settings, prevCache) {
   var tracks = (snapshot && snapshot.tracks) || [];
-  var targets = [];
+  var isArr = Array.isArray;
+  var str = String;
   var issues = [];
+  var parts = [];
+  var nextCache = {};
+  var prev = prevCache || null;
   var stats = {
     tracksSeen: tracks.length,
     tracksActive: 0,
@@ -1524,6 +1679,9 @@ function buildArrangementTargets(snapshot, settings) {
   for (var ti = 0; ti < tracks.length; ti++) {
     var track = tracks[ti];
     if (!track) continue;
+    // 只有 ScoreSync 生成的快照声明 notes 数组不可变（变化时换新数组）才复用片段缓存；
+    // 调用方手工传入并可原地修改的快照始终全量重建，避免遗漏原地编辑。
+    var cacheableTrack = track._snapshotImmutable === true;
     var role = track.role;
     if (!activeRole(role)) continue; // 不参与 / 未注册
     if (truthy(track.isPlayingTrack)) {
@@ -1533,30 +1691,113 @@ function buildArrangementTargets(snapshot, settings) {
     }
     stats.tracksActive++;
     var clips = track.clips || [];
+    var trackKey = (track.key !== undefined && track.key !== null) ? str(track.key) : str(ti);
+    var trackName = track.name || '';
     for (var ci = 0; ci < clips.length; ci++) {
       var clip = clips[ci];
       if (!clip) continue;
       stats.clipsTotal++;
-      var trackKey = (track.key !== undefined && track.key !== null) ? String(track.key) : String(ti);
-      var clipKey = (clip.key !== undefined && clip.key !== null) ? String(clip.key) : String(ci);
-      unfoldClip(clip, {
-        trackIndex: ti,
-        trackName: track.name || '',
-        trackKey: trackKey,
-        clipKey: clipKey,
-        role: role,
-      }, targets, stats);
+      var clipKey = (clip.key !== undefined && clip.key !== null) ? str(clip.key) : str(ci);
+      var cacheKey = trackKey + '\u0000' + clipKey;
+      var metaKey = [clip.is_midi_clip, clip.muted, clip.start_time, clip.end_time,
+        clip.start_marker, clip.end_marker, clip.looping, clip.loop_start, clip.loop_end].join('|');
+      var ent = cacheableTrack && prev && Object.prototype.hasOwnProperty.call(prev, cacheKey) ? prev[cacheKey] : null;
+      var sameClip = !!(ent && ent.metaKey === metaKey
+        && ent.trackIndex === ti && ent.trackName === trackName && ent.role === role
+        && ent.trackKey === trackKey && ent.clipKey === clipKey);
+      var reuse = !!(sameClip && ent.notes === clip.notes);
+      var part, delta;
+      if (reuse) {
+        part = ent.targets;
+        delta = ent.delta;
+        nextCache[cacheKey] = ent;
+      } else if (sameClip && cacheableTrack) {
+        var clipCtx = {
+          trackIndex: ti, trackName: trackName, trackKey: trackKey, clipKey: clipKey, role: role,
+        };
+        var patched = patchClipTargets(clip, ent, clipCtx);
+        if (patched) {
+          part = patched.targets;
+          delta = patched.delta;
+          nextCache[cacheKey] = {
+            notes: clip.notes, metaKey: metaKey, trackIndex: ti, trackName: trackName,
+            role: role, trackKey: trackKey, clipKey: clipKey, targets: part, delta: delta,
+            start: patched.start, passes: patched.passes,
+            groupOffsets: patched.groupOffsets, noteStatus: patched.noteStatus,
+            groupedTargets: patched.groupedTargets,
+          };
+        } else {
+          part = [];
+          delta = emptyDelta();
+          var patchCache = {};
+          unfoldClip(clip, clipCtx, part, delta, patchCache);
+          part.sort(compareTargetOrder);
+          patchCache.notes = clip.notes; patchCache.metaKey = metaKey;
+          patchCache.trackIndex = ti; patchCache.trackName = trackName; patchCache.role = role;
+          patchCache.trackKey = trackKey; patchCache.clipKey = clipKey;
+          patchCache.targets = part; patchCache.delta = delta;
+          nextCache[cacheKey] = patchCache;
+        }
+      } else {
+        part = [];
+        delta = emptyDelta();
+        var cacheData = cacheableTrack ? {} : null;
+        unfoldClip(clip, {
+          trackIndex: ti,
+          trackName: trackName,
+          trackKey: trackKey,
+          clipKey: clipKey,
+          role: role,
+        }, part, delta, cacheData);
+        part.sort(compareTargetOrder);
+        if (cacheableTrack) {
+          cacheData.notes = clip.notes; cacheData.metaKey = metaKey;
+          cacheData.trackIndex = ti; cacheData.trackName = trackName; cacheData.role = role;
+          cacheData.trackKey = trackKey; cacheData.clipKey = clipKey;
+          cacheData.targets = part; cacheData.delta = delta;
+          nextCache[cacheKey] = cacheData;
+        }
+      }
+      parts.push(part);
+      stats.clipsConsidered += delta.clipsConsidered;
+      stats.clipsMuted += delta.clipsMuted;
+      stats.clipsNonMidi += delta.clipsNonMidi;
+      stats.clipsInvalid += delta.clipsInvalid;
+      stats.clipsEmpty += delta.clipsEmpty;
+      stats.notesConsidered += delta.notesConsidered;
+      stats.notesMuted += delta.notesMuted;
+      stats.notesInvalid += delta.notesInvalid;
+      stats.targets += delta.targets;
+      stats.byRole.left += delta.byRole.left;
+      stats.byRole.right += delta.byRole.right;
+      stats.byRole.unsplit += delta.byRole.unsplit;
+      for (var dp = 0; dp < 128; dp++) {
+        if (delta.byPitch[dp]) stats.byPitch[dp] = (stats.byPitch[dp] || 0) + delta.byPitch[dp];
+      }
     }
   }
 
-  targets.sort(function (a, b) {
-    if (a.onsetBeat !== b.onsetBeat) return a.onsetBeat - b.onsetBeat;
-    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
-    return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
-  });
+  var total = 0;
+  for (var pi = 0; pi < parts.length; pi++) total += parts[pi].length;
+  var targets = new Array(total);
+  var to = 0;
+  for (var pj = 0; pj < parts.length; pj++) {
+    var pa = parts[pj];
+    for (var pk = 0; pk < pa.length; pk++) targets[to++] = pa[pk];
+  }
+  targets.sort(compareTargetOrder);
 
   updateRangeCounts(stats, settings);
-  return { targets: targets, counts: stats, issues: issues };
+  var result = { targets: targets, counts: stats, issues: issues };
+  // 未改片段的目标对象与统计增量可复用；非枚举，不改变现有返回结构/序列化。
+  try {
+    Object.defineProperty(result, '_cache', {
+      value: nextCache, enumerable: false, configurable: true, writable: true,
+    });
+  } catch (e) {
+    result._cache = nextCache;
+  }
+  return result;
 }
 
 // 调用方传入归一化设置。切换键数只访问 MIDI 音高桶，无需重读谱面或重建索引。
@@ -1631,6 +1872,8 @@ if (typeof module !== 'undefined' && module.exports) {
 
 var TI_EPS = 1e-9;
 var TI_DEFAULT_MAX_ROUNDS = 256;
+var TI_PITCH_KEYS = [];
+for (var TI_PK = 0; TI_PK < 128; TI_PK++) TI_PITCH_KEYS[TI_PK] = 'p' + TI_PK;
 
 function tiTruthy(v) {
   return v === true || v === 1 || v === '1';
@@ -1756,41 +1999,84 @@ function TargetIndex(targets, options) {
 
 TargetIndex.prototype._build = function (targets) {
   var list = (targets && typeof targets.length === 'number') ? targets : [];
-  var rows = [];
+  var num = Number;
+  var isf = isFinite;
+  var str = String;
+  var sorted = new Array(list.length);
+  var endVals = new Array(list.length);
+  var pitchVals = new Array(list.length);
+  var kept = 0;
   var skipped = 0;
+  // 快路径：上游 buildArrangementTargets 与 visibleTargets 过滤都保持
+  // (onsetBeat, pitch, id) 升序。已有序时无需为每个目标建行对象再排序；
+  // 乱序/非法输入仍走原排序路径，语义一致。
+  var ordered = true;
+  var prevOnset = 0;
+  var prevPitch = 0;
+  var prevId = null;
+  var havePrev = false;
   for (var i = 0; i < list.length; i++) {
     var t = list[i];
     if (!t || typeof t !== 'object') { skipped++; continue; }
-    var onset = Number(t.onsetBeat);
-    var end = Number(t.endBeat);
-    var pitch = Number(t.pitch);
-    if (!isFinite(onset) || !isFinite(end) || !isFinite(pitch)) { skipped++; continue; }
-    rows.push({
-      t: t,
-      order: i,
-      onset: onset,
-      end: end,
-      pitch: pitch,
-      idVal: t.id,
-    });
+    var onset = num(t.onsetBeat);
+    var end = num(t.endBeat);
+    var pitch = num(t.pitch);
+    if (!isf(onset) || !isf(end) || !isf(pitch)) { skipped++; continue; }
+    if (ordered && havePrev) {
+      if (onset < prevOnset) ordered = false;
+      else if (onset === prevOnset) {
+        if (pitch < prevPitch) ordered = false;
+        else if (pitch === prevPitch) {
+          var idVal = t.id;
+          if (idVal !== prevId && !(idVal > prevId)) ordered = false;
+        }
+      }
+    }
+    sorted[kept] = t;
+    endVals[kept] = end;
+    pitchVals[kept] = pitch;
+    kept++;
+    havePrev = true;
+    prevOnset = onset;
+    prevPitch = pitch;
+    prevId = t.id;
   }
-  rows.sort(function (a, b) {
-    if (a.onset !== b.onset) return a.onset - b.onset;
-    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
-    if (a.idVal !== b.idVal) return a.idVal < b.idVal ? -1 : 1;
-    return a.order - b.order;
-  });
-
-  var n = rows.length;
-  var sorted = new Array(n);
+  sorted.length = kept;
+  endVals.length = kept;
+  pitchVals.length = kept;
+  if (!ordered) {
+    var rows = [];
+    for (var ri = 0; ri < list.length; ri++) {
+      var rt = list[ri];
+      if (!rt || typeof rt !== 'object') continue;
+      var ro = num(rt.onsetBeat);
+      var re = num(rt.endBeat);
+      var rp = num(rt.pitch);
+      if (!isf(ro) || !isf(re) || !isf(rp)) continue;
+      rows.push({ t: rt, order: ri, onset: ro, end: re, pitch: rp, idVal: rt.id });
+    }
+    rows.sort(function (a, b) {
+      if (a.onset !== b.onset) return a.onset - b.onset;
+      if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+      if (a.idVal !== b.idVal) return a.idVal < b.idVal ? -1 : 1;
+      return a.order - b.order;
+    });
+    sorted = new Array(rows.length);
+    endVals = new Array(rows.length);
+    pitchVals = new Array(rows.length);
+    for (var rj = 0; rj < rows.length; rj++) {
+      sorted[rj] = rows[rj].t;
+      endVals[rj] = rows[rj].end;
+      pitchVals[rj] = rows[rj].pitch;
+    }
+  }
+  var n = sorted.length;
   var size = 1;
   while (size < n) size <<= 1;
   var maxEnd = new Array(size * 2);
-  for (var k = 0; k < maxEnd.length; k++) maxEnd[k] = -Infinity;
+  maxEnd.fill(-Infinity);
   for (var j = 0; j < n; j++) {
-    var row = rows[j];
-    sorted[j] = row.t;
-    maxEnd[size + j] = row.end;
+    maxEnd[size + j] = endVals[j];
   }
   for (var node = size - 1; node >= 1; node--) {
     var left = maxEnd[node * 2];
@@ -1800,13 +2086,17 @@ TargetIndex.prototype._build = function (targets) {
 
   var pitchLists = Object.create(null);
   var byId = Object.create(null);
+  // 音高键预先建表，避免对每个目标反复拼字符串。
+  var pitchKeys = TI_PITCH_KEYS;
   for (var q = 0; q < n; q++) {
     var item = sorted[q];
-    var pkey = 'p' + String(Number(item.pitch));
+    var pv = pitchVals[q];
+    var pkey = (pv >= 0 && pv <= 127 && (pv | 0) === pv)
+      ? pitchKeys[pv] : ('p' + str(pv));
     var bucket = pitchLists[pkey];
     if (!bucket) { bucket = []; pitchLists[pkey] = bucket; }
-    bucket.push(item);
-    var idKey = String(item.id);
+    bucket[bucket.length] = item;
+    var idKey = item.id;
     if (byId[idKey] === undefined) byId[idKey] = item;
   }
 
@@ -2186,7 +2476,8 @@ if (typeof module !== 'undefined' && module.exports) {
  *    已提交 meta/notes，不重读、不发布；观察值稳定满 300ms 后才提交新 meta 并标
  *    needsRead 立即重读该片段。观察值回到已提交值则撤销 pending。新建片段、新激活/
  *    重新参与轨的片段立即读；只改片段索引/路径只更新定位，不要求重读 notes。
- *  - notes 无可靠通知，按片段轮询核对：
+ *  - notes 默认按片段轮询核对。循环播放且已绑定有效 notes 通知时，
+ *    变化优先唤醒读取，静态内容仍每 1200ms 复核。其余场景沿用原节奏：
  *      · 播放中且可见/活跃（视窗与片段 [start_time,end_time) 相交，或显式 activeClipKeys）：
  *        约 300ms（activePollMs）。
  *      · 其他参与片段：约 1900ms（normalPollMs，留 5ms tick 余量保证 ≤2s）。
@@ -2278,6 +2569,19 @@ if (typeof module !== 'undefined' && module.exports) {
  *  - 元数据变化延迟 = metaDebounceMs（默认 300ms）+ 调用间隔；notes 变化延迟 =
  *    activePollMs/normalPollMs + 调用间隔。宿主调用间隔过大时实际延迟随之变大。
  *  - 不新建谱面索引/数组排序；下游由 snapshot 构建索引。未在真实 Max/Live 运行。
+ *
+ * v0.3 性能：
+ *  - 每次 getNotes 后先与上次成功读取的规范化音符逐项比较（单趟、不分配、不排序）。
+ *    数值按 normalize 的同一口径转换后比较，note_id 按严格类型比较；“新数组、相同内容”
+ *    与复用旧数组都走快速路径：跳过规范化、三份签名与排序/序列化，只更新读取时间，
+ *    notesChanged 不变、不发布。
+ *  - 任一字段、note_id 或顺序不同即进入慢路径：重新规范化并用单趟顺序/交换律散列
+ *    同时算三份签名（无排序、无大字符串），三类签名的语义与发布规则不变。
+ *  - env.budgetMs（或构造选项 budgetMs，默认 0=不限）为单次 sync 的读取时间预算：
+ *    超预算后不再开始新的 notes 读取（至少读取 1 个到期片段），强制片段留到下一轮，
+ *    保证心跳/调度不被大批次长时间占用。预算只限制本轮读取数量，不改变轮询上限。
+ *  - 非强制到期片段按超期比例（已超过轮询周期多少）降序调度，同超期才偏向活跃片段；
+ *    未读完的普通到期片段由核心在下一心跳继续，避免活跃片段永久压住远端/普通片段。
  */
 
 var SCORE_SYNC_DEFAULTS = {
@@ -2289,6 +2593,7 @@ var SCORE_SYNC_DEFAULTS = {
   previewBeats: 8,
   pastBeats: 2,
   assumeAllMidiWhenNoneReported: true,
+  budgetMs: 0,
 };
 
 var SCORE_SYNC_MIN_BUDGET = 2;
@@ -2359,114 +2664,258 @@ function scoreSyncParseRoleEntry(entry) {
  * 生成的快照可直接交给 buildArrangementTargets（由宿主/测试调用）。
  */
 function scoreSyncNormalizeNotes(notes) {
-  if (!Array.isArray(notes)) throw new Error('gateway.getNotes returned non-array');
+  // 全局函数/构造器在 Max 包脚本与 Node VM 中查找成本高，缓存为局部引用；
+  // 单次遍历直接写索引，避免每字段调用跨作用域转换函数（25k 音符约 200k 次）。
+  var isArr = Array.isArray;
+  var isf = isFinite;
+  var num = Number;
+  if (!isArr(notes)) throw new Error('gateway.getNotes returned non-array');
+  function toNum(v, fallback) {
+    if (isArr(v)) v = v[0];
+    var x = num(v);
+    return isf(x) ? x : fallback;
+  }
+  function toMute(v) {
+    if (isArr(v)) v = v[0];
+    if (v === true || v === 'true') return 1;
+    if (v === false || v === 'false') return 0;
+    var x = num(v);
+    return isf(x) ? (x ? 1 : 0) : 0;
+  }
   var out = [];
+  var k = 0;
+  var nan = 0 / 0;
   for (var i = 0; i < notes.length; i++) {
     var n = notes[i];
     if (!n) continue;
-    out.push({
+    var muteRaw = n.mute !== undefined ? n.mute : n.muted;
+    out[k++] = {
       note_id: (n.note_id !== undefined && n.note_id !== null) ? n.note_id : ((n.id !== undefined) ? n.id : i),
-      pitch: scoreSyncToFiniteNumber(n.pitch, NaN),
-      start_time: scoreSyncToFiniteNumber(n.start_time !== undefined ? n.start_time : n.startTime, NaN),
-      duration: scoreSyncToFiniteNumber(n.duration, NaN),
-      velocity: scoreSyncToFiniteNumber(n.velocity, 100),
-      mute: scoreSyncToBoolNumber(n.mute !== undefined ? n.mute : n.muted),
-      probability: n.probability !== undefined ? scoreSyncToFiniteNumber(n.probability, 1) : 1,
-      velocity_deviation: n.velocity_deviation !== undefined ? scoreSyncToFiniteNumber(n.velocity_deviation, 0) : 0,
-      release_velocity: n.release_velocity !== undefined ? scoreSyncToFiniteNumber(n.release_velocity, 64) : 64,
-    });
+      pitch: toNum(n.pitch, nan),
+      start_time: toNum(n.start_time !== undefined ? n.start_time : n.startTime, nan),
+      duration: toNum(n.duration, nan),
+      velocity: toNum(n.velocity, 100),
+      mute: toMute(muteRaw),
+      probability: n.probability !== undefined ? toNum(n.probability, 1) : 1,
+      velocity_deviation: n.velocity_deviation !== undefined ? toNum(n.velocity_deviation, 0) : 0,
+      release_velocity: n.release_velocity !== undefined ? toNum(n.release_velocity, 64) : 64,
+    };
   }
   return out;
 }
 
-function scoreSyncNumText(v, fallback) {
-  var n = scoreSyncToFiniteNumber(v, fallback);
-  if (n === 0) n = 0; // -0 → 0
-  return String(n);
-}
-
-// 仅谱面语义字段：pitch/start_time/duration/velocity/mute（不含 note_id 等）
-function scoreSyncCanonScoreNote(n) {
-  return [
-    scoreSyncNumText(n.pitch, NaN),
-    scoreSyncNumText(n.start_time !== undefined ? n.start_time : n.startTime, NaN),
-    scoreSyncNumText(n.duration, NaN),
-    scoreSyncNumText(n.velocity, 100),
-    String(scoreSyncToBoolNumber(n.mute !== undefined ? n.mute : n.muted)),
-  ].join(',');
-}
-
-// 身份指纹字段：与 SS.fingerprintTrack 的 canonNote 对齐，不含 note_id
-function scoreSyncCanonIdentityNote(n) {
-  return [
-    scoreSyncNumText(n.pitch, NaN),
-    scoreSyncNumText(n.start_time !== undefined ? n.start_time : n.startTime, NaN),
-    scoreSyncNumText(n.duration, NaN),
-    scoreSyncNumText(n.velocity, 100),
-    String(scoreSyncToBoolNumber(n.mute !== undefined ? n.mute : n.muted)),
-    scoreSyncNumText(n.probability !== undefined ? n.probability : 1, 1),
-    scoreSyncNumText(n.velocity_deviation !== undefined ? n.velocity_deviation : 0, 0),
-    scoreSyncNumText(n.release_velocity !== undefined ? n.release_velocity : 64, 64),
-  ].join(',');
-}
-
-// 稳定 64 位组合哈希（两个 32 位散列），仅用于等值比较；不要求加密强度
-function scoreSyncHashString(str) {
-  var h1 = 0x811c9dc5 | 0;
-  var h2 = 5381 | 0;
-  for (var i = 0; i < str.length; i++) {
-    var c = str.charCodeAt(i);
-    h1 ^= c;
-    h1 = (h1 + (h1 << 1) + (h1 << 4) + (h1 << 7) + (h1 << 8) + (h1 << 24)) | 0;
-    h2 = ((h2 << 5) + h2 + c) | 0;
-  }
-  function hex(x) {
-    var s = (x >>> 0).toString(16);
-    while (s.length < 8) s = '0' + s;
-    return s;
-  }
-  return hex(h1) + hex(h2);
-}
-
-function scoreSyncCanonLines(notes, canonFn) {
-  var lines = [];
-  if (notes && notes.length) {
-    for (var i = 0; i < notes.length; i++) {
-      if (notes[i]) lines.push(canonFn(notes[i]));
-    }
-  }
-  lines.sort();
-  return lines;
+/*
+ * 三份 notes 签名改为单趟增量散列（Max 9 / V8 支持 Float64Array）：
+ *  - score / identity 用逐音符 64 位散列做交换律累加，保持“与音符顺序无关”；
+ *  - state 按数组顺序折叠（含 note_id），保持“顺序/内部字段变化必触发快照刷新”。
+ * 旧实现每条音符构造规范字符串、排序整份数组再拼接哈希，25k 音符编辑时约 196ms，
+ * 且为三份签名各遍历/分配一次。这里一次遍历、零排序、零大字符串，语义等价：
+ * 数值按 normalize 后的 Number 比较（-0 归一，NaN 作为一个稳定值），
+ * 字段范围与 score / identity / state 的划分保持 v0.2 不变。
+ */
+function scoreSyncHex32(x) {
+  var s = (x >>> 0).toString(16);
+  while (s.length < 8) s = '0' + s;
+  return s;
 }
 
 /*
- * score 语义 notes 签名（旧导出名保留为 score 语义）：
- * 只含 pitch/start_time/duration/velocity/mute；不含 note_id、probability、
- * velocity_deviation、release_velocity；与音符数组顺序无关。
+ * 返回 { score, identity, state }。三份签名与旧版语义逐类对齐：
+ *  score   : pitch/start_time/duration/velocity/mute，忽略顺序与 note_id/概率字段；
+ *  identity: 再纳入 probability/velocity_deviation/release_velocity，仍忽略顺序与 note_id；
+ *  state   : 全部规范化字段 + note_id + 顺序。
+ * 内容等价判定不依赖具体摘要文本格式；导出单函数与 _readClipNotes 共用此实现。
  */
-function scoreSyncNotesSig(notes) {
-  var lines = scoreSyncCanonLines(notes, scoreSyncCanonScoreNote);
-  return 's' + lines.length + ':' + scoreSyncHashString(lines.join(';'));
-}
-
-/*
- * 身份 notes 签名：pitch/start_time/duration/velocity/mute/probability/
- * velocity_deviation/release_velocity；不含 note_id；与顺序无关。
- */
-function scoreSyncIdentityNotesSig(notes) {
-  var lines = scoreSyncCanonLines(notes, scoreSyncCanonIdentityNote);
-  return 'i' + lines.length + ':' + scoreSyncHashString(lines.join(';'));
-}
-
-// 内部完整状态签名（含 note_id 与顺序），仅用于判断 snapshot 是否需要刷新
-function scoreSyncStateNotesSig(notes) {
-  var parts = [];
+function scoreSyncSignNotes(notes) {
+  // Max v8 的包脚本运行在全局上下文，反复查全局函数/全局 var 很慢；
+  // 把哈希器与缓冲引用放到本次调用局部，热循环内只做局部变量访问。
+  var imul = Math.imul;
+  var FNV = 0x01000193;
+  var f64 = new Float64Array(1);
+  var u32 = new Uint32Array(f64.buffer);
+  function mix(h, x) {
+    return imul(h ^ (x | 0), FNV);
+  }
+  function hashNum(h, n) {
+    if (n === 0) n = 0; // -0 与 0 等价
+    if (n !== n) {
+      h = mix(h, 0x7ff80000);
+      return mix(h, 0);
+    }
+    f64[0] = n;
+    h = mix(h, u32[0]);
+    return mix(h, u32[1]);
+  }
+  function hashStr(h, s) {
+    s = String(s);
+    for (var i = 0; i < s.length; i++) h = mix(h, s.charCodeAt(i));
+    return h;
+  }
+  function hashId(h, id) {
+    if (id === null) return mix(h, 0x4e554c4c);
+    var t = typeof id;
+    if (t === 'number') return hashNum(mix(h, 0x4e554d), id);
+    if (t === 'string') return hashStr(mix(h, 0x535452), id);
+    if (t === 'boolean') return mix(h, id ? 0x545255 : 0x46414c);
+    if (t === 'undefined') return mix(h, 0x554e4446);
+    // 对象/函数 note_id 是罕见路径：保持旧状态签名以 JSON 表示判断等价性。
+    return hashStr(mix(h, 0x4f424a), JSON.stringify(id));
+  }
+  var sA = 0x811c9dc5 | 0, sB = 0x9e3779b9 | 0;
+  var iA = 0x2545f491 | 0, iB = 0x85ebca6b | 0;
+  var tA = 0xc2b2ae35 | 0, tB = 0x27d4eb2f | 0;
+  var a, b, n;
+  var count = 0;
   if (notes && notes.length) {
-    for (var i = 0; i < notes.length; i++) {
-      if (notes[i]) parts.push(JSON.stringify(notes[i]));
+    for (var k = 0; k < notes.length; k++) {
+      n = notes[k];
+      if (!n) continue;
+      count++;
+      // score：5 个字段
+      a = 0x811c9dc5 | 0; b = 0x5381 | 0;
+      a = hashNum(a, n.pitch); b = hashNum(b, n.pitch);
+      a = hashNum(a, n.start_time); b = hashNum(b, n.start_time);
+      a = hashNum(a, n.duration); b = hashNum(b, n.duration);
+      a = hashNum(a, n.velocity); b = hashNum(b, n.velocity);
+      a = mix(a, n.mute); b = mix(b, n.mute);
+      sA = (sA + a) | 0; sB = (sB + b) | 0;
+      // identity：score 的 5 字段 + 概率 3 字段
+      a = 0x2545f491 | 0; b = 0x9e3779b9 | 0;
+      a = hashNum(a, n.pitch); b = hashNum(b, n.pitch);
+      a = hashNum(a, n.start_time); b = hashNum(b, n.start_time);
+      a = hashNum(a, n.duration); b = hashNum(b, n.duration);
+      a = hashNum(a, n.velocity); b = hashNum(b, n.velocity);
+      a = mix(a, n.mute); b = mix(b, n.mute);
+      a = hashNum(a, n.probability); b = hashNum(b, n.probability);
+      a = hashNum(a, n.velocity_deviation); b = hashNum(b, n.velocity_deviation);
+      a = hashNum(a, n.release_velocity); b = hashNum(b, n.release_velocity);
+      iA = (iA + a) | 0; iB = (iB + b) | 0;
+      // state：按顺序折叠全部字段与 note_id
+      tA = hashId(tA, n.note_id); tB = hashId(tB, n.note_id);
+      tA = hashNum(tA, n.pitch); tB = hashNum(tB, n.pitch);
+      tA = hashNum(tA, n.start_time); tB = hashNum(tB, n.start_time);
+      tA = hashNum(tA, n.duration); tB = hashNum(tB, n.duration);
+      tA = hashNum(tA, n.velocity); tB = hashNum(tB, n.velocity);
+      tA = hashNum(tA, n.probability); tB = hashNum(tB, n.probability);
+      tA = hashNum(tA, n.velocity_deviation); tB = hashNum(tB, n.velocity_deviation);
+      tA = hashNum(tA, n.release_velocity); tB = hashNum(tB, n.release_velocity);
+      tA = mix(tA, n.mute); tB = mix(tB, n.mute);
     }
   }
-  return 'f' + parts.length + ':' + scoreSyncHashString(parts.join('\u0001'));
+  return {
+    score: 's' + count + ':' + scoreSyncHex32(sA) + scoreSyncHex32(sB),
+    identity: 'i' + count + ':' + scoreSyncHex32(iA) + scoreSyncHex32(iB),
+    state: 'f' + count + ':' + scoreSyncHex32(tA) + scoreSyncHex32(tB),
+  };
+}
+
+function scoreSyncExportSignNotes(notes) {
+  // 导出函数可能被外部/测试用原始 note 对象调用：先按模块同一 normalize 口径补默认值、
+  // 处理别名/数组/数值转换再签名；内部 _readClipNotes 已持有规范化数组，直接走 signNotes。
+  if (!Array.isArray(notes)) return scoreSyncSignNotes([]);
+  return scoreSyncSignNotes(scoreSyncNormalizeNotes(notes));
+}
+function scoreSyncNotesSig(notes) { return scoreSyncExportSignNotes(notes).score; }
+function scoreSyncIdentityNotesSig(notes) { return scoreSyncExportSignNotes(notes).identity; }
+function scoreSyncStateNotesSig(notes) { return scoreSyncExportSignNotes(notes).state; }
+
+// ---------------------------------------------------------------------------
+// v0.3 未改动快速比较：与 normalize 完全相同的字段口径，单趟逐项比较，无分配/无排序。
+// 返回 true 表示与上次成功读取的规范化音符（含顺序、note_id）完全一致。
+// ---------------------------------------------------------------------------
+
+function scoreSyncNotesUnchanged(raw, prev) {
+  // 全部转换内联并缓存内置函数引用：Max v8/VM 中全局查找相对昂贵，此函数每 300ms 处理整片段。
+  var isArray = Array.isArray;
+  if (!isArray(raw) || !isArray(prev)) return false;
+  var isf = isFinite;
+  var num = Number;
+  var nan = 0 / 0;
+  var j = 0;
+  var plen = prev.length;
+  var rlen = raw.length;
+  for (var i = 0; i < rlen; i++) {
+    var n = raw[i];
+    if (!n) continue;
+    if (j >= plen) return false;
+    var p = prev[j];
+    var nid = (n.note_id !== undefined && n.note_id !== null)
+      ? n.note_id : (n.id !== undefined ? n.id : i);
+    var pid = p.note_id;
+    // 对象/函数型 note_id 可能被原地修改，引用相等不足以证明内容未变 → 走慢路径用状态签名核对。
+    if (nid !== null && (typeof nid === 'object' || typeof nid === 'function')) return false;
+    if (pid !== null && (typeof pid === 'object' || typeof pid === 'function')) return false;
+    if (!(nid === pid || (nid !== nid && pid !== pid))) return false;
+
+    var v = n.pitch;
+    if (isArray(v)) v = v[0];
+    var x = num(v);
+    if (!isf(x)) x = nan;
+    var y = p.pitch;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.start_time !== undefined ? n.start_time : n.startTime;
+    if (isArray(v)) v = v[0];
+    x = num(v);
+    if (!isf(x)) x = nan;
+    y = p.start_time;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.duration;
+    if (isArray(v)) v = v[0];
+    x = num(v);
+    if (!isf(x)) x = nan;
+    y = p.duration;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.velocity;
+    if (isArray(v)) v = v[0];
+    x = num(v);
+    if (!isf(x)) x = 100;
+    y = p.velocity;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.mute !== undefined ? n.mute : n.muted;
+    if (isArray(v)) v = v[0];
+    var m;
+    if (v === true || v === 'true') m = 1;
+    else if (v === false || v === 'false') m = 0;
+    else {
+      x = num(v);
+      m = isf(x) ? (x ? 1 : 0) : 0;
+    }
+    if (m !== p.mute) return false;
+
+    if (n.probability !== undefined) {
+      v = n.probability;
+      if (isArray(v)) v = v[0];
+      x = num(v);
+      if (!isf(x)) x = 1;
+      y = p.probability;
+      if (!(x === y || (x !== x && y !== y))) return false;
+    } else if (p.probability !== 1) return false;
+
+    if (n.velocity_deviation !== undefined) {
+      v = n.velocity_deviation;
+      if (isArray(v)) v = v[0];
+      x = num(v);
+      if (!isf(x)) x = 0;
+      y = p.velocity_deviation;
+      if (!(x === y || (x !== x && y !== y))) return false;
+    } else if (p.velocity_deviation !== 0) return false;
+
+    if (n.release_velocity !== undefined) {
+      v = n.release_velocity;
+      if (isArray(v)) v = v[0];
+      x = num(v);
+      if (!isf(x)) x = 64;
+      y = p.release_velocity;
+      if (!(x === y || (x !== x && y !== y))) return false;
+    } else if (p.release_velocity !== 64) return false;
+
+    j++;
+  }
+  return j === plen;
 }
 
 function scoreSyncClipMetaSig(meta) {
@@ -2552,12 +3001,15 @@ function ScoreSync(gateway, options) {
   }
   o.previewBeats = scoreSyncClampNumber(o.previewBeats, SCORE_SYNC_DEFAULTS.previewBeats, 0);
   o.pastBeats = scoreSyncClampNumber(o.pastBeats, SCORE_SYNC_DEFAULTS.pastBeats, 0);
+  o.budgetMs = scoreSyncClampNumber(o.budgetMs, 0, 0);
   this.options = o;
 
   this.roles = options.roles !== undefined ? options.roles : {};
   this._candidateKeys = {};
   this._candidateRefreshKeys = {};
   this._trackCache = new Map();
+  this._noteTexts = new Map();
+  this._noteTextChars = 0;
   this._trackOrder = [];
   this._prevMetaSig = '';
   this._structureEpoch = 0;
@@ -2587,6 +3039,10 @@ function ScoreSync(gateway, options) {
     batchesCompleted: 0,
     batchesFailed: 0,
     batchesStale: 0,
+    notesFastSkips: 0,
+    notesParseSkips: 0,
+    notesSlowReads: 0,
+    signatureBuilds: 0,
   };
 }
 
@@ -3038,6 +3494,7 @@ ScoreSync.prototype._pendingState = function (now, priority) {
   var forcedPendingKeys = [];
   var pollDueKeys = [];
   var eligibleCount = 0;
+  var nextDueAt = 0;
   var seq = 0;
   for (var ti = 0; ti < this._trackOrder.length; ti++) {
     var track = this._trackCache.get(this._trackOrder[ti]);
@@ -3048,6 +3505,8 @@ ScoreSync.prototype._pendingState = function (now, priority) {
       eligibleCount++;
       var active = priority.isActive(clip);
       var interval = active ? this.options.activePollMs : this.options.normalPollMs;
+      var watch = active && this.gateway.noteWatch && this.gateway.noteWatch(clip.path, clip.key);
+      if (watch) interval = watch.dirty ? 0 : Math.min(1200, this.options.normalPollMs);
       var elapsed = now - clip.lastSuccessMs;
       var due = false;
       var forced = false;
@@ -3062,6 +3521,16 @@ ScoreSync.prototype._pendingState = function (now, priority) {
         due = true;
         pollDueKeys.push(clip.key);
       }
+      if (!clip.needsRead) {
+        if (clip.pendingMetaSig) {
+          // 元数据待提交：在去抖到期时唤醒一次，避免被排除出 nextDueAt 后等下一整轮。
+          var metaDueAt = clip.pendingMetaSinceMs + this.options.metaDebounceMs;
+          if (nextDueAt === 0 || metaDueAt < nextDueAt) nextDueAt = metaDueAt;
+        } else if (!due) {
+          var dueAt = clip.lastSuccessMs + interval;
+          if (nextDueAt === 0 || dueAt < nextDueAt) nextDueAt = dueAt;
+        }
+      }
       if (due) {
         tasks.push({
           clip: clip, track: track, active: active, forced: forced,
@@ -3073,6 +3542,10 @@ ScoreSync.prototype._pendingState = function (now, priority) {
   }
   tasks.sort(function (a, b) {
     if (a.forced !== b.forced) return a.forced ? -1 : 1;
+    // 非强制任务按绝对未读时长（lastSuccess 越旧越先）排序，而不是按轮询周期
+    // 归一化后的比例：饱和时活跃片段的相对超期涨得更快，会永久压住普通片段。
+    // 同未读时长才偏向活跃片段，再按遍历顺序稳定排序。
+    if (!a.forced && a.lastSuccessMs !== b.lastSuccessMs) return a.lastSuccessMs - b.lastSuccessMs;
     if (a.active !== b.active) return a.active ? -1 : 1;
     if (a.lastSuccessMs !== b.lastSuccessMs) return a.lastSuccessMs - b.lastSuccessMs;
     return a.seq - b.seq;
@@ -3082,6 +3555,7 @@ ScoreSync.prototype._pendingState = function (now, priority) {
     forcedPendingKeys: forcedPendingKeys,
     pollDueKeys: pollDueKeys,
     eligibleCount: eligibleCount,
+    nextDueAt: nextDueAt,
   };
 };
 
@@ -3138,6 +3612,26 @@ ScoreSync.prototype._fillBatchStats = function (callStats, now) {
   }
 };
 
+// 仅保存原文和轻量令牌，不引用已移除的轨道、音符或 LiveAPI 对象。
+// 最多 64 份、12 Mi 个 UTF-16 码元。超大结果及非字符串走逐项比较。
+ScoreSync.prototype._rememberNoteText = function (clip, text) {
+  var maxChars = 12 * 1024 * 1024;
+  var cache = this._noteTexts;
+  if (cache.has(clip.textToken)) {
+    this._noteTextChars -= cache.get(clip.textToken).length;
+    cache.delete(clip.textToken);
+  }
+  if (!text || text.length > maxChars) return;
+  while (cache.size >= 64 || this._noteTextChars + text.length > maxChars) {
+    var first = cache.keys().next().value;
+    this._noteTextChars -= cache.get(first).length;
+    cache.delete(first);
+  }
+  if (!clip.textToken) clip.textToken = {};
+  cache.set(clip.textToken, text);
+  this._noteTextChars += text.length;
+};
+
 ScoreSync.prototype._readClipNotes = function (task, now, callStats) {
   var clip = task.clip;
   var track = task.track;
@@ -3148,27 +3642,46 @@ ScoreSync.prototype._readClipNotes = function (task, now, callStats) {
   this.counters.notesReads++;
   var err = null;
   try {
-    var raw = this.gateway.getNotes(clip.path);
-    var normalized = scoreSyncNormalizeNotes(raw);
-    var sSig = scoreSyncNotesSig(normalized);
-    var iSig = scoreSyncIdentityNotesSig(normalized);
-    var stSig = scoreSyncStateNotesSig(normalized);
-    var changed = !clip.hadSuccess || sSig !== clip.scoreNotesSig
-      || iSig !== clip.identityNotesSig || stSig !== clip.stateNotesSig;
-    if (changed) {
-      callStats.notesChanged++;
-      this.counters.notesChanged++;
+    var memo = { previous: this._noteTexts.get(clip.textToken), notes: clip.hadSuccess ? clip.notes : null };
+    var raw = this.gateway.getNotes(clip.path, memo);
+    var unchanged = memo.hit || (clip.hadSuccess && scoreSyncNotesUnchanged(raw, clip.notes));
+    if (memo.hit) this.counters.notesParseSkips++;
+    if (unchanged) {
+      // 快速路径：内容与上次完全相同（包括“新数组、相同内容”）。跳过规范化、排序与序列化。
+      // 保留上次的规范化数组/签名作为快照数据（内容等价），不置 _stateDirty。
+      callStats.notesFastSkips++;
+      this.counters.notesFastSkips++;
+    } else {
+      // 慢路径：任意字段、note_id 或顺序变化，或首次读取。按原 v0.2 语义规范化并重算三份签名。
+      var normalized = scoreSyncNormalizeNotes(raw);
+      // 三份签名单趟计算，避免同一片段依次排序/序列化三次。
+      var sigs = scoreSyncSignNotes(normalized);
+      var sSig = sigs.score;
+      var iSig = sigs.identity;
+      var stSig = sigs.state;
+      callStats.signatureBuilds += 3;
+      this.counters.signatureBuilds += 3;
+      var changed = !clip.hadSuccess || sSig !== clip.scoreNotesSig
+        || iSig !== clip.identityNotesSig || stSig !== clip.stateNotesSig;
+      if (changed) {
+        callStats.notesChanged++;
+        this.counters.notesChanged++;
+      }
+      clip.notes = normalized;
+      clip.scoreNotesSig = sSig;
+      clip.identityNotesSig = iSig;
+      clip.stateNotesSig = stSig;
+      callStats.notesSlowReads++;
+      this.counters.notesSlowReads++;
+      if (changed) this._stateDirty = true;
     }
-    clip.notes = normalized;
-    clip.scoreNotesSig = sSig;
-    clip.identityNotesSig = iSig;
-    clip.stateNotesSig = stSig;
+    // 完整解析和签名都成功后才能提交，失败重试绝不拿坏 JSON 命中。
+    this._rememberNoteText(clip, memo.text);
     clip.hadSuccess = true;
     clip.needsRead = false;
     clip.lastAttemptMs = now;
     clip.lastSuccessMs = now;
     clip.lastError = null;
-    if (changed) this._stateDirty = true;
   } catch (e) {
     err = {
       path: clip.path, scope: 'notes', trackIndex: track.index, trackKey: track.key,
@@ -3283,6 +3796,28 @@ ScoreSync.prototype._buildSnapshot = function () {
         looping: m.looping, loop_start: m.loop_start, loop_end: m.loop_end,
         notes: c.eligible ? c.notes : [],
       });
+    }
+    // 身份指纹缓存键：仅由 fingerprintTrack 真正读取的 MIDI clip 元数据与身份音符内容
+    // 决定（与轨名/轨序/clip key/note_id/顺序无关），供 settings-state 在未变轨上跳过重算。
+    var fpParts = [];
+    for (var fj = 0; fj < t.clips.length; fj++) {
+      var fc = t.clips[fj];
+      var fm = fc.meta;
+      var fmidi = fm.is_midi_clip === 1 || fm.is_midi_clip === true || fm.is_midi_clip === '1';
+      if (!fmidi) continue;
+      fpParts.push(fc.metaSig + '|' + (fc.eligible ? fc.identityNotesSig : '') + '|' + (fc.hadSuccess ? 1 : 0));
+    }
+    fpParts.sort();
+    try {
+      Object.defineProperty(st, '_fpKey', {
+        value: fpParts.join('\n'), enumerable: false, configurable: true,
+      });
+      Object.defineProperty(st, '_snapshotImmutable', {
+        value: true, enumerable: false, configurable: true,
+      });
+    } catch (e) {
+      st._fpKey = fpParts.join('\n');
+      st._snapshotImmutable = true;
     }
     tracks.push(st);
   }
@@ -3418,8 +3953,10 @@ ScoreSync.prototype.sync = function (now, env) {
 
   var callStats = {
     metaReads: 0, notesReads: 0, notesFailed: 0, notesChanged: 0,
+    notesFastSkips: 0, notesSlowReads: 0, signatureBuilds: 0, budgetExhausted: false,
     forcedReads: 0, pollReads: 0,
     clipsEligible: 0, clipsPending: 0, pollsPending: 0,
+    nextDueAt: 0,
     budget: 0, cadenceMs: 0,
     publishes: 0, statePublishes: 0,
     metaMs: 0, notesMs: 0, slowestNotesReadMs: 0, durationMs: 0,
@@ -3439,6 +3976,7 @@ ScoreSync.prototype.sync = function (now, env) {
     callStats.clipsEligible = stateErr.eligibleCount;
     callStats.clipsPending = stateErr.forcedPendingKeys.length;
     callStats.pollsPending = stateErr.pollDueKeys.length;
+    callStats.nextDueAt = stateErr.nextDueAt;
     var errList = scan.errors.concat(this._collectClipErrors());
     this._finishStats(callStats, syncStarted, now);
     return this._result(false, scoreSyncNoFlags(), errList, callStats, stateErr.forcedPendingKeys);
@@ -3452,6 +3990,11 @@ ScoreSync.prototype.sync = function (now, env) {
   if (before.tasks.length && budget > 0) {
     var attempted = 0;
     for (var i = 0; i < before.tasks.length && attempted < budget; i++) {
+      var budgetMs = Number(env.budgetMs !== undefined && env.budgetMs !== null ? env.budgetMs : this.options.budgetMs) || 0;
+      if (budgetMs > 0 && attempted > 0 && (Date.now() - syncStarted) >= budgetMs) {
+        callStats.budgetExhausted = true;
+        break;
+      }
       var task = before.tasks[i];
       if (!task.clip.eligible) continue;
       if (task.forced && !this._batch) this._openBatch(now);
@@ -3470,6 +4013,7 @@ ScoreSync.prototype.sync = function (now, env) {
   var clipErrors = this._collectClipErrors();
   callStats.clipsPending = after.forcedPendingKeys.length;
   callStats.pollsPending = after.pollDueKeys.length;
+  callStats.nextDueAt = after.nextDueAt;
   // 发布门：只看向待强制读取的片段 + 未解决读取错误；普通到期不阻塞
   var complete = after.forcedPendingKeys.length === 0 && clipErrors.length === 0;
 
@@ -3504,6 +4048,7 @@ if (typeof module !== 'undefined' && module.exports) {
     scoreSyncNotesSig: scoreSyncNotesSig,
     scoreSyncIdentityNotesSig: scoreSyncIdentityNotesSig,
     scoreSyncStateNotesSig: scoreSyncStateNotesSig,
+    scoreSyncNotesUnchanged: scoreSyncNotesUnchanged,
   };
 }
 
@@ -3552,6 +4097,7 @@ function DemoScheduler(arbiter, options) {
   this.prevBeat = null;
   this.prevWallMs = null;
   this.wasPlaying = false;
+  this._roleReadyBeats = null;
   this.hasSample = false;
   this.gapMs = Number(options.gapMs) > 0 ? Number(options.gapMs) : SCHED_GAP_MS;
 
@@ -3638,8 +4184,20 @@ DemoScheduler.prototype._releaseAll = function (out, events, reason) {
   for (var i = 0; i < voices.length; i++) this._releaseVoice(voices[i], out, events, reason);
 };
 
-DemoScheduler.prototype._trigger = function (target, out, events, nowBeat, skipEnded) {
+// 同一心跳前可能连续修改多个角色，分别保留各轨最近一次就绪位置。
+DemoScheduler.prototype.markTracksReady = function (keys, beat) {
+  if (!this._roleReadyBeats) this._roleReadyBeats = new Map();
+  for (var i = 0; i < keys.length; i++) this._roleReadyBeats.set(keys[i], beat);
+};
+
+DemoScheduler.prototype._trigger = function (target, out, events, nowBeat, skipEnded, readyBeats) {
   if (this.active.has(target.id)) return false;
+  if (readyBeats && readyBeats.has(target.trackKey)) {
+    var ready = readyBeats.get(target.trackKey);
+    // 读拍失败时从当前拍加入；已循环折返时不沿用上一圈的下界。
+    if (ready === null) ready = nowBeat;
+    if (ready <= nowBeat + SCHED_EPS && target.onsetBeat < ready - SCHED_EPS) return false;
+  }
   if (skipEnded && target.endBeat <= nowBeat + SCHED_EPS) {
     this.stats.skippedShort++;
     return false;
@@ -3648,6 +4206,7 @@ DemoScheduler.prototype._trigger = function (target, out, events, nowBeat, skipE
   for (var i = 0; i < bytes.length; i++) out.push(bytes[i]);
   var voice = {
     targetId: target.id,
+    trackKey: target.trackKey,
     role: target.role,
     pitch: target.pitch,
     onsetBeat: target.onsetBeat,
@@ -3709,6 +4268,8 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
   if (!(bpm > 0)) bpm = 120;
   var wallMs = schedNum(transport && transport.wallMs, 0);
   var playing = schedBool(transport && transport.playing);
+  var readyBeats = this._roleReadyBeats;
+  this._roleReadyBeats = null;
   targets = targets || [];
   allowedRoles = allowedRoles || [];
 
@@ -3834,7 +4395,7 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
         this.stats.skippedShort++;
         continue;
       }
-      this._trigger(tg, out, events, beat, true);
+      this._trigger(tg, out, events, beat, true, readyBeats);
     }
   } else {
     // 正常前进：合并按拍排序的“到达结束拍释放”和“区间内起音触发”
@@ -3873,7 +4434,7 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
         // 可能已在 sync/前面事件中被移除；_releaseVoice 自带存在性检查
         this._releaseVoice(ev.voice, out, events, 'end');
       } else {
-        this._trigger(ev.target, out, events, beat, false);
+        this._trigger(ev.target, out, events, beat, false, readyBeats);
       }
     }
     // 若某个起音后的目标在同一次轮询内已经结束（极短音或大 tick 间隔），立即释放
@@ -3917,12 +4478,34 @@ DemoScheduler.prototype.transportLost = function (reason) {
   this.prevBeat = null;
   this.prevWallMs = null;
   this.wasPlaying = false;
+  this._roleReadyBeats = null;
   this.hasSample = true;
   return { bytes: out, events: events };
 };
 
 DemoScheduler.prototype.getActiveVoices = function () {
   return Array.from(this.active.values());
+};
+
+// 仅释放指定轨道上的活动自动音：角色重配未完成时保留未变声部的长音。
+DemoScheduler.prototype.releaseTracksNow = function (blockedTrackKeys, reason) {
+  var out = [];
+  var events = [];
+  if (!blockedTrackKeys || blockedTrackKeys.size === 0 || this.active.size === 0) {
+    return { bytes: out, events: events };
+  }
+  var voices = [];
+  this.active.forEach(function (v) {
+    if (blockedTrackKeys.has(String(v.trackKey))) voices.push(v);
+  });
+  voices.sort(function (a, b) {
+    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+    return a.targetId < b.targetId ? -1 : (a.targetId > b.targetId ? 1 : 0);
+  });
+  for (var i = 0; i < voices.length; i++) {
+    this._releaseVoice(voices[i], out, events, reason || 'role_change');
+  }
+  return { bytes: out, events: events };
 };
 
 // 仅在外部已完成统一清理（如 panic）时丢弃活动表，不额外发 Note Off
@@ -4195,11 +4778,17 @@ function PracticeEngine(options) {
   this.scheduler = new D.DemoScheduler(this.arbiter, { channel: 0, gapMs: options.gapMs });
   this.judge = new D.Judge();
   this.index = { targets: [], counts: null, issues: [] };
+  this._targetCache = null;
+  // 角色切换尚未完成时，仅从调度目标中屏蔽发生变化的轨道；UI/判定索引
+  // 仍保留上一完整快照，未变轨道的活动声部与后续起音不受影响。
+  this._roleTargets = null;
+  this._roleTrackSig = '';
   this.targetIndex = new D.TargetIndex([]);
   this.visibleIndex = new D.TargetIndex([]);
   this.visibleTargets = [];
   this.hiddenUnsplit = 0;
   this.scoreVersion = 0;
+  this._indexRebuildPending = false;
   this.transport = {
     beat: 0, bpm: 120, playing: false, wallMs: 0,
     loop: false, loopStart: 0, loopEnd: 0, valid: false,
@@ -4225,13 +4814,29 @@ function PracticeEngine(options) {
 
 PracticeEngine.prototype._refreshDerived = function () {
   var policy = this.policy;
-  var visible = [];
-  for (var i = 0; i < this.index.targets.length; i++) {
-    var t = this.index.targets[i];
-    if (policy.visibleRoles.indexOf(t.role) >= 0) visible.push(t);
+  var allVisible = policy.visibleRoles.indexOf('left') >= 0
+    && policy.visibleRoles.indexOf('right') >= 0
+    && policy.visibleRoles.indexOf('unsplit') >= 0;
+  var visible;
+  if (allVisible) {
+    visible = this.index.targets;
+  } else {
+    visible = [];
+    for (var i = 0; i < this.index.targets.length; i++) {
+      var t = this.index.targets[i];
+      if (policy.visibleRoles.indexOf(t.role) >= 0) visible.push(t);
+    }
   }
   this.visibleTargets = visible;
-  this.visibleIndex = new this._D.TargetIndex(visible);
+  // 双手/全部角色可见时（最常见的 49 键双手模式），可见目标就是全部目标：
+  // 复用同一 TargetIndex，避免对 50k 目标重复建树/排序。手部模式或角色筛选
+  // 产生子集时仍单独建 visibleIndex。
+  if (visible.length === this.index.targets.length && this.targetIndex
+      && this.targetIndex.count === this.index.targets.length) {
+    this.visibleIndex = this.targetIndex;
+  } else {
+    this.visibleIndex = new this._D.TargetIndex(visible);
+  }
   this.hiddenUnsplit = (policy.hiddenRoles.indexOf('unsplit') >= 0)
     ? this._D.countTargetsByRole(this.index.targets, 'unsplit')
     : 0;
@@ -4241,7 +4846,14 @@ PracticeEngine.prototype._rebuildIndexes = function (versionChanged) {
   var arr = (this.index && this.index.targets) || [];
   for (var i = 0; i < arr.length; i++) {
     // 稳定目标顺序供同分 tie-break；放在非枚举属性，避免影响消息序列化。
-    try { Object.defineProperty(arr[i], '_order', { value: i, enumerable: false, configurable: true }); } catch (e) { arr[i]._order = i; }
+    if (arr[i]._order === i && Object.prototype.hasOwnProperty.call(arr[i], '_order')) continue;
+    try {
+      Object.defineProperty(arr[i], '_order', {
+        value: i, enumerable: false, configurable: true, writable: true,
+      });
+    } catch (e) {
+      arr[i]._order = i;
+    }
   }
   this.targetIndex = new this._D.TargetIndex(arr);
   this._refreshDerived();
@@ -4308,7 +4920,11 @@ PracticeEngine.prototype.getPolicy = function () {
 
 PracticeEngine.prototype.setArrangementSnapshot = function (snapshot) {
   this.snapshot = snapshot;
-  this.index = this._D.buildArrangementTargets(snapshot, this.settings);
+  this.index = this._D.buildArrangementTargets(snapshot, this.settings, this._targetCache);
+  this._targetCache = this.index._cache || null;
+  this._indexRebuildPending = false;
+  this._roleTargets = null;
+  this._roleTrackSig = '';
   this.scoreVersion++;
   this._rebuildIndexes(true);
   return this.index;
@@ -4319,14 +4935,74 @@ PracticeEngine.prototype.setArrangementSnapshot = function (snapshot) {
  * 这里从 snapshot 唯一一次 buildArrangementTargets，再建立显示/判定窗口。
  * 只有新版本号才替换；半成品由 ScoreSync 拦截，不会到这里。
  */
-PracticeEngine.prototype.setPublishedIndex = function (publication) {
+PracticeEngine.prototype.applyPublishedTargets = function (publication) {
   if (!publication) return false;
   var newVersion = Number(publication.version) || 0;
   if (!(newVersion > this.scoreVersion)) return false;
   this.scoreVersion = newVersion;
   this.snapshot = publication.snapshot || this.snapshot;
-  this.index = this._D.buildArrangementTargets(this.snapshot, this.settings);
+  this.index = this._D.buildArrangementTargets(this.snapshot, this.settings, this._targetCache);
+  this._targetCache = this.index._cache || null;
+  this._roleTargets = null;
+  this._roleTrackSig = '';
+  // 调度器只需要 index.targets；判定/窗口查询所需的 TargetIndex 留到同一拍的
+  // engine.tick 之后完成，避免把“必须先换新目标再调度”与全量索引重建叠在一起。
+  this._indexRebuildPending = true;
+  return true;
+};
+
+/*
+ * 角色切换 incomplete 期间的选择性调度过滤：
+ *  - 旧快照中撤销/替换的轨道立即从自动调度中屏蔽并释放其活动音；
+ *  - 未变轨道的目标、长音与后续起音完整保留；
+ *  - 完整新快照发布后由 applyPublishedTargets/setArrangementSnapshot 自动解除。
+ */
+PracticeEngine.prototype.setRoleChangeTrackFilter = function (blockedTrackKeys) {
+  var keys = Array.isArray(blockedTrackKeys) ? blockedTrackKeys : [];
+  var norm = [];
+  for (var i = 0; i < keys.length; i++) norm.push(String(keys[i]));
+  norm.sort();
+  var sig = norm.join('\u0000');
+  if (sig === this._roleTrackSig) return [];
+  this._roleTrackSig = sig;
+  if (norm.length === 0) {
+    this._roleTargets = null;
+    return [];
+  }
+  var blocked = new Map();
+  for (var j = 0; j < norm.length; j++) blocked.set(norm[j], true);
+  var source = (this.index && this.index.targets) || [];
+  var filtered = [];
+  for (var k = 0; k < source.length; k++) {
+    if (!blocked.has(String(source[k].trackKey))) filtered.push(source[k]);
+  }
+  // 旧索引里没有这些轨道的目标（例如纯新增角色）时仍使用原数组，
+  // 避免无谓地让调度器按新数组重建排序/索引。
+  this._roleTargets = filtered.length === source.length ? null : filtered;
+  var res = this.scheduler.releaseTracksNow(blocked, 'role_change');
+  for (var ri = 0; ri < res.events.length; ri++) {
+    if (res.events[ri].type === 'off') this.stats.demoOff++;
+  }
+  return res.bytes;
+};
+
+PracticeEngine.prototype.finishPublishedIndexes = function () {
+  if (!this._indexRebuildPending) return false;
+  this._indexRebuildPending = false;
   this._rebuildIndexes(true);
+  return true;
+};
+
+PracticeEngine.prototype.setPublishedIndex = function (publication) {
+  if (!publication) return false;
+  var newVersion = Number(publication.version) || 0;
+  if (!this.applyPublishedTargets(publication)) {
+    if (this._indexRebuildPending && newVersion === this.scoreVersion) {
+      return this.finishPublishedIndexes();
+    }
+    return false;
+  }
+  this.finishPublishedIndexes();
   return true;
 };
 
@@ -4390,7 +5066,7 @@ PracticeEngine.prototype.tick = function (transport) {
   this._loopKey = loopKeyBefore;
   if (loopKeyChanged) { this.judge.reset(); this._clearTransientFeedback(); this.loopCycle = 0; }
 
-  var res = this.scheduler.update(this.transport, this.index.targets, roles);
+  var res = this.scheduler.update(this.transport, this._roleTargets || this.index.targets, roles);
   if (res.discontinuity) {
     this.stats.resyncs++;
     this._clearTransientFeedback();
@@ -4522,11 +5198,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev, atMs) {
   var candidates = this._candidatesForJudgment(ev.note, liveBeat);
   // 过晚补按不限在起音附近：另按当前拍位查整个仍在发声的同音小节。
   // 这里复用与持续重合相同的窗口，让 500ms/1s 后的长音补按仍能给向下折角。
-  var overlaps = [];
-  var sounding = this._soundingTargetsAt(liveBeat);
-  for (var i = 0; i < sounding.length; i++) {
-    if (sounding[i].pitch === ev.note) overlaps.push(sounding[i]);
-  }
+  var overlaps = this._soundingTargetsAt(liveBeat, ev.note);
   var result = this.judge.evaluate({
     pitch: ev.note,
     liveBeat: liveBeat,
@@ -4552,7 +5224,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev, atMs) {
  * 当前拍位下仍与判定线相交的可见目标出现（当前轮；循环内裁到右边界）。
  * 与窗口/判定相同的绝对轮次键；用于 sustained 显示和过晚补按。
  */
-PracticeEngine.prototype._soundingTargetsAt = function (beat) {
+PracticeEngine.prototype._soundingTargetsAt = function (beat, pitch) {
   var out = [];
   if (!this.visibleIndex) return out;
   var tr = this.transport;
@@ -4561,6 +5233,7 @@ PracticeEngine.prototype._soundingTargetsAt = function (beat) {
   var baseList = this.visibleIndex.queryOverlaps(beat, beat + PE_EPS) || [];
   for (var i = 0; i < baseList.length; i++) {
     var t = baseList[i];
+    if (pitch !== undefined && t.pitch !== pitch) continue;
     if (loopOn) {
       if (inLoop) {
         if (t.onsetBeat < tr.loopStart - PE_EPS || t.onsetBeat >= tr.loopEnd - PE_EPS) continue;
@@ -4594,17 +5267,19 @@ PracticeEngine.prototype._pruneOnsets = function (now) {
   }
 };
 
-PracticeEngine.prototype.handleLiveByte = function (byte, atMs) {
+// Max 传入即时输出回调，先交付经过仲裁的 MIDI，再处理可选的演奏反馈。
+// 纯模块调用者未传回调时仍按原约定返回字节数组。
+PracticeEngine.prototype.handleLiveByte = function (byte, atMs, send) {
   var out = [];
   var events = this.parser.feed(byte);
   for (var i = 0; i < events.length; i++) {
     var ev = events[i];
     var bytes;
-    if (this._D.isNoteAttack(ev)) {
+    var attack = this._D.isNoteAttack(ev);
+    if (attack) {
       this.stats.liveNoteOn++;
       this.receivedLive = true;
       bytes = this.arbiter.liveNoteOn(ev.channel, ev.note, ev.velocity, ev.bytes);
-      this._evaluateLiveAttack(ev, atMs);
     } else if (this._D.isNoteRelease(ev)) {
       this.stats.liveNoteOff++;
       bytes = this.arbiter.liveNoteRelease(ev.channel, ev.note, ev.bytes);
@@ -4616,7 +5291,17 @@ PracticeEngine.prototype.handleLiveByte = function (byte, atMs) {
       bytes = ev.bytes;
     }
     if (!bytes) continue;
-    for (var j = 0; j < bytes.length; j++) out.push(bytes[j]);
+    if (send) send(bytes);
+    else for (var j = 0; j < bytes.length; j++) out.push(bytes[j]);
+    if (attack) {
+      try {
+        this._evaluateLiveAttack(ev, atMs);
+      } catch (e) {
+        delete this._onsetByPitch[ev.note];
+        this.stats.feedbackErrors = (this.stats.feedbackErrors || 0) + 1;
+        this.lastFeedbackError = String((e && e.message) || e);
+      }
+    }
   }
   return out;
 };
@@ -5275,6 +5960,11 @@ function MaxLomGateway(LiveAPICtor) {
   this._readCache = null;
   this.lastError = '';
   this.notesCalls = 0;
+  this.hostNoteMaxMs = 0;
+  this.noteWatches = new Map();
+  this.observeLoop = false;
+  this.notesChanged = false;
+  this.watchFailed = false;
 }
 
 MaxLomGateway.prototype._api = function (path) {
@@ -5287,12 +5977,65 @@ MaxLomGateway.prototype._api = function (path) {
   return api;
 };
 
-MaxLomGateway.prototype.beginRead = function () {
+MaxLomGateway.prototype.beginRead = function (observeLoop) {
   this._readCache = new Map();
+  this.observeLoop = !!observeLoop;
+  this.notesChanged = false;
+  this.noteWatches.forEach(function (w) { w.used = false; });
+};
+
+MaxLomGateway.prototype._unwatch = function (path, w) {
+  w.live = false;
+  this.noteWatches.delete(path);
+  try { w.api.property = ''; } catch (e) { /* 对象可能已经移除 */ }
 };
 
 MaxLomGateway.prototype.endRead = function () {
+  var self = this;
+  this.noteWatches.forEach(function (w, path) {
+    if (!w.used) self._unwatch(path, w);
+  });
   this._readCache = null;
+};
+
+MaxLomGateway.prototype.clearWatches = function () {
+  var self = this;
+  this.noteWatches.forEach(function (w, path) { self._unwatch(path, w); });
+  this.notesChanged = false;
+  this.observeLoop = false;
+};
+
+// 仅播放循环内的活动 MIDI 片段使用 notes 通知。回调只标记变化，
+// 不在通知中访问 LOM 或发布目标。无有效 ID 或不支持订阅时保留原轮询。
+MaxLomGateway.prototype.noteWatch = function (path, key) {
+  if (!this.observeLoop || this.watchFailed || !this._readCache) return null;
+  var w = this.noteWatches.get(path);
+  try {
+    var current = this._readCache.get(path);
+    if (!current || !('property' in current) || !Number(current.id) || String(current.id) !== key) return null;
+    if (w && (w.key !== key || String(w.api.id) !== key || w.api.property !== 'notes')) {
+      this._unwatch(path, w);
+      w = null;
+    }
+    if (!w) {
+      if (this.noteWatches.size >= 16) return null;
+      var self = this;
+      w = { key: key, live: true, dirty: true };
+      w.api = new this.LiveAPI(function () {
+        if (w.live) { w.dirty = true; self.notesChanged = true; }
+      }, path);
+      w.api.property = 'notes';
+      if (String(w.api.id) !== key || w.api.property !== 'notes') throw new Error('notes unavailable');
+      this.noteWatches.set(path, w);
+    }
+    w.used = true;
+    return w;
+  } catch (e) {
+    if (w) this._unwatch(path, w);
+    this.watchFailed = true;
+    this.clearWatches();
+    return null;
+  }
 };
 
 MaxLomGateway.prototype.getCount = function (path, child) {
@@ -5335,17 +6078,31 @@ MaxLomGateway.prototype.getOwnTrackPath = function () {
   return p;
 };
 
-MaxLomGateway.prototype.getNotes = function (clipPath) {
+MaxLomGateway.prototype.getNotes = function (clipPath, memo) {
   var api = this._api(clipPath);
   this.notesCalls++;
+  var watch = this.noteWatches.get(clipPath);
+  // 先清标记，读取过程中收到的新通知留给下一拍。失败重试仍走强制读取。
+  if (watch) watch.dirty = false;
   var res;
   try {
+    var start = Date.now();
     res = api.call('get_notes_extended', 0, 128, 0, 1000000);
+    this.hostNoteMaxMs = Math.max(this.hostNoteMaxMs, Date.now() - start);
   } catch (e) {
     this.lastError = 'get_notes_extended failed: ' + String((e && e.message) || e);
     throw new Error(this.lastError);
   }
   try {
+    // 仍然每次询问 Live。只对完全一致的不可变字符串复用上次成功的规范化结果。
+    if (memo && typeof res === 'string') {
+      memo.text = res;
+      if (res === memo.previous && memo.notes) {
+        this.lastError = '';
+        memo.hit = true;
+        return memo.notes;
+      }
+    }
     var notes = parseNotesResult(res);
     this.lastError = '';
     return notes;
@@ -5365,7 +6122,7 @@ if (typeof module !== 'undefined' && module.exports) {
 
 
 /* ===== max-core.js ===== */
-/* global outlet, post, LiveAPI, Dict, Date, Math, JSON, String, Number, Array, Object, Set, Map, isFinite */
+/* global outlet, post, LiveAPI, Dict, MaxString, Date, Math, JSON, String, Number, Array, Object, Set, Map, isFinite */
 
 /*
  * YL 练琴 v8 核心胶水（PRD2 / v0.2）。
@@ -5398,6 +6155,14 @@ var UI_FRAME_MS = 13;
 var UI_LEASE_MS = 280;
 var UI_HELLO_LEASE_MS = 1000;
 var UI_STALL_RESEND_MS = 450;
+// 浮窗按实测绘制耗时/帧间隔分级降级（PRD2 §07.2）：先减少装饰，再由核心降低送帧频率。
+// 0=正常；1=装饰降级、20ms 一帧（约 50fps）；2=深度降级、33ms 一帧（约 30fps）。
+var UI_FRAME_MS_DEGRADED_1 = 20;
+var UI_FRAME_MS_DEGRADED_2 = 33;
+var uiDegradeLevel = 0;
+var uiPerfPaintMs = 0;
+var uiPerfIntervalMs = 0;
+var uiPerfReports = 0;
 var IDLE_POLL_MS = 20;
 var PLAY_POLL_MS = 5;
 var PLAY_STATE_POLL_MS = 20;
@@ -5405,6 +6170,28 @@ var TEMPO_POLL_MS = 50;
 var LOOP_POLL_MS = 50;
 var STOP_FULL_POLL_MS = 250;
 var UI_MARGIN_BEATS = 2;
+// 单次 ScoreSync 的读取时间预算：一次心跳中最多连续读取约 6ms 的音符，剩余的普通到期片段
+// 留到下一轮（强制/编辑片段优先），避免两个超大片段在同一拍叠加成一次百毫秒级阻塞。
+var SCORE_SYNC_BUDGET_MS = 6;
+// 片段元数据去抖：播放/窗口打开时扫描较密，保留 300ms 避免连续拖动中间态；
+// 停播关窗的普通轮询间隔本身已达 1.6–1.9s，首次看到的变化已足够稳定，立即提交才能保持 2s 上限。
+var SCORE_META_DEBOUNCE_MS = 300;
+// 普通轮询目标间隔：单片段保持 1900 ms（E1 停播 10s 核对 5 次不增加空闲负载）；
+// 有多个参与片段时提前到 1600 ms，为读取预算外的分批补读（含 P0-03 的 26ms
+// 读取量级）、播放中主同步最多 180 ms 的检查相位与版本发布预留时间。
+var SCORE_NORMAL_POLL_MS_SINGLE = 1900;
+var SCORE_NORMAL_POLL_MS_MULTI = 1600;
+// 播放中给单片段普通轮询预留 50ms 读取/发布余量；停播仍回到 1900ms 保 E1。
+var SCORE_PLAYING_NORMAL_POLL_MS = 1850;
+// 停播普通轮询的到期余量：40ms 读取/发布缓冲，配合到期前 5ms 精确心跳，
+// 单片段 1900ms + 40ms + 60ms 动态读取仍不超过 2s。
+var SCORE_NORMAL_SYNC_MARGIN_MS = 35;
+// 停播到期前最后一段改用 5ms 心跳，避免 20ms 定时粒度把 60ms 读取推过 2000ms。
+var SCORE_DUE_FAST_WINDOW_MS = 30;
+// 预算用尽但仍有普通到期片段：下一心跳立即继续，不要等一个完整轮询周期。
+var SCORE_SYNC_POLL_FOLLOWUP_MS = 5;
+// 已初始化后的编辑：若本轮同步已耗时较多，引擎索引重建放到下一拍，避免叠加成 >100ms 心跳。
+var SCORE_PUBLICATION_DEFER_SYNC_MS = 25;
 
 var transport = { beat: 0, bpm: 120, playing: false, loop: false, loopStart: 0, loopEnd: 0, wallMs: 0, valid: false };
 var playKnown = false;
@@ -5418,11 +6205,18 @@ var transportBackoffMs = 0;
 var TRANSPORT_RETRY_MIN_MS = 100;
 var TRANSPORT_RETRY_MAX_MS = 1000;
 var transportErrorText = '';
-var lastTransportSignature = '';
 
 var timerOn = false;
 var timerMs = 0;
 
+// Max 的普通文本消息会生成长期存在的符号。播放帧只发送固定的缓冲区名称和序号。
+// 同一时间最多一帧在途，重发、强制更新时由接收方校验序号。
+var frameBuffer = null;
+var bufferUnavailable = false;
+var loopWindowIds = new Map();
+var loopWindowSize = 0;
+var selectedWindowId = 0;
+var loopWindowHits = 0;
 var uiSeq = 0;
 var uiAckedSeq = 0;
 var uiPendingSeq = 0;
@@ -5452,10 +6246,23 @@ var scoreFailureSince = 0;
 var scoreErrorText = '';
 var scoreInitialized = false;
 var lastScoreBatchAt = 0;
-var scoreStats = { batches: 0, notesReads: 0, maxMs: 0, lastMs: 0, published: 0 };
+var lastNormalPollAt = 0; // 最近一次普通档同步（或主动读取音符）；不因窗租约早期空扫而重置
+var scoreStats = { batches: 0, notesReads: 0, maxMs: 0, metaMaxMs: 0, lastMs: 0, published: 0 };
 var scoreNextBatchAt = 0; // 尚有强制批次/读取错误时提前下一轮；普通轮询仍按主节奏
+var scoreNextDueAt = 0; // ScoreSync 回报的最早普通轮询到期时刻（绝对时钟）
+var scoreDrainFast = false; // 普通到期片段在预算外未读完：停播也临时用 5 ms 心跳
+var scoreNormalPollMs = SCORE_NORMAL_POLL_MS_SINGLE; // 按当前参与片段数选择的普通轮询目标
 var scoreFollowup = false; // 身份刚改变：下一 tick 立即按新角色发布一次
-var diagStats = { ticks: 0, tickSumMs: 0, tickMaxMs: 0, uiFrames: 0, lastUiAt: 0 };
+var roleSyncNotBefore = 0; // 角色命令后的首次整轨同步相位，避免命令回调内重读并保留余量
+var roleRefreshPending = false; // 改谱后的指纹刷新延后到下一空闲心跳，避免与编辑发布叠加
+var roleRefreshDeferred = 0;
+var roleRefreshRuns = 0;
+var roleRefreshMaxMs = 0;
+var scoreSyncRanThisTick = false;
+var pendingScoreResult = null;
+var scorePublicationDeferred = 0;
+var diagStats = { ticks: 0, tickSumMs: 0, tickMaxMs: 0, uiFrames: 0, lastUiAt: 0,
+  lastPlayingTick: null, playingTicksOver25: 0, longestPlayingGap: 0 };
 
 function nowMs() { return Date.now(); }
 
@@ -5535,7 +6342,19 @@ function deviceRouteText() {
   return '';
 }
 
+// 关示范的设置消息可能先于最后一批自动 Note Off，须等释放后才能切回直通。
+var midiPath = 1;
+function syncMidiPath() {
+  var automatic = initialized && runtimeState === 'active'
+    && (engine.policy.autoRoles.length > 0 || engine.scheduler.active.size > 0);
+  var next = automatic ? 2 : 1;
+  if (midiPath === next) return;
+  midiPath = next;
+  outlet(4, 'ylMidiPath', next);
+}
+
 function emitDeviceState() {
+  syncMidiPath();
   outlet(4, 'ylRoute', 'set', deviceRouteText());
   outlet(4, 'ylDemo', 'set', engine.settings.demoOn ? 1 : 0);
 }
@@ -5572,7 +6391,15 @@ function setTimer(ms) {
 
 function syncTimer() {
   if (runtimeState === 'active' && initialized) {
-    setTimer(transport.valid && transport.playing ? PLAY_POLL_MS : IDLE_POLL_MS);
+    var fast = (transport.valid && transport.playing) || scoreDrainFast || !!pendingScoreResult;
+    if (!fast && scoreNextDueAt > 0) {
+      var now = nowMs();
+      // 停播无窗时只在到期前的小窗口内提高心跳精度；正常空闲仍为 20ms。
+      if (now >= uiLeaseUntil && scoreNextDueAt + SCORE_NORMAL_SYNC_MARGIN_MS - now <= SCORE_DUE_FAST_WINDOW_MS) {
+        fast = true;
+      }
+    }
+    setTimer(fast ? PLAY_POLL_MS : IDLE_POLL_MS);
   } else {
     setTimer(0);
   }
@@ -5624,11 +6451,20 @@ function init() {
   scoreErrorText = '';
   scoreInitialized = false;
   lastScoreBatchAt = 0;
+  lastNormalPollAt = 0;
   scoreNextBatchAt = 0;
+  scoreNextDueAt = 0;
+  scoreDrainFast = false;
+  scoreNormalPollMs = SCORE_NORMAL_POLL_MS_SINGLE;
   scoreFollowup = false;
+  roleSyncNotBefore = 0;
+  roleRefreshPending = false;
   lastWindowSig = '';
   windowDirty = true;
   uiDirty = true;
+  uiDegradeLevel = 0;
+  uiPerfPaintMs = 0;
+  uiPerfIntervalMs = 0;
   uiPendingSeq = 0;
   uiAckedSeq = 0;
   stateGraceUntil = now + STATE_RESTORE_GRACE_MS;
@@ -5640,11 +6476,15 @@ function init() {
 }
 
 function releaseRuntime(reason) {
+  if (pendingScoreResult) flushPendingScoreResult();
+  if (roleRefreshPending && roleBook) runDeferredRoleRefresh();
   if (runtimeState === 'active') {
     var out = engine.transportLost(reason || 'runtime_release');
     emitBytes(out);
     engine.deferAutoUntilNextStart();
   }
+  if (gateway) gateway.clearWatches();
+  diagStats.lastPlayingTick = null;
   if (runtimeGuard) runtimeGuard.release();
   initialized = false;
   transport.valid = false;
@@ -5653,6 +6493,7 @@ function releaseRuntime(reason) {
   uiPendingSeq = 0;
   uiAckedSeq = 0;
   uiLeaseUntil = 0;
+  roleRefreshPending = false;
   setTimer(0);
 }
 
@@ -5682,7 +6523,7 @@ function retryRuntime(andOpen) {
     forceTransportRead = true;
     // 显式重开：先取当前传输拍位与播放状态，再按当前轮询节拍同步一次。
     pollTransport(now);
-    publishScoreNow(now);
+    publishScoreNow(now, true);
     uiDirty = true;
     windowDirty = true;
     if (andOpen) {
@@ -5720,6 +6561,7 @@ function applyPersistedState() {
   // 恢复分两步：先枚举轨道，再以一次性候选扫描读取各 MIDI 轨的 clips/notes，
   // 在完整快照上按结构指纹匹配角色。不预知候选 key，也不让未决候选长期参与轮询。
   restorePhase = (persistedState.records && persistedState.records.length) ? 'meta' : 'idle';
+  roleRefreshPending = false;
   if (initialized) {
     if (scoreSync) {
       scoreSync.setRoles({});
@@ -5727,8 +6569,13 @@ function applyPersistedState() {
     }
     scoreInitialized = false;
     lastScoreBatchAt = 0;
+    lastNormalPollAt = 0;
     scoreNextBatchAt = 0;
+    scoreNextDueAt = 0;
+    scoreDrainFast = false;
+    scoreNormalPollMs = SCORE_NORMAL_POLL_MS_SINGLE;
     scoreFollowup = false;
+    roleSyncNotBefore = 0;
     uiDirty = true;
     windowDirty = true;
     publishScoreNow(nowMs());
@@ -5818,10 +6665,56 @@ function appliedSig(view) {
   return parts.join(',');
 }
 
+/*
+ * 角色切换期间只屏蔽角色发生变化的轨道：
+ *  - 撤销/替换的旧角色立即退出调度；新增/替换的新角色从读取完成拍起加入；
+ *  - 角色未变的轨继续使用上一完整快照的目标，长音与后续起音不中断；
+ *  - handleScoreResult 在同步不完整/失败时也会调用，覆盖恢复、开窗等所有同步入口。
+ */
+function roleChangedTrackKeys(joining) {
+  var out = [];
+  if (!engine || !roleView) return out;
+  var applied = roleView.applied || {};
+  var seen = {};
+  var tracks = (engine.snapshot && engine.snapshot.tracks) || [];
+  for (var i = 0; i < tracks.length; i++) {
+    var t = tracks[i];
+    if (!t) continue;
+    var key = String(t.key);
+    if (seen[key]) continue;
+    seen[key] = true;
+    var oldRole = String(t.role || 'none');
+    var newRole = String(applied[key] || 'none');
+    if (oldRole !== newRole && (joining ? newRole : oldRole) !== 'none') out.push(key);
+  }
+  if (!joining) return out;
+  var appliedKeys = Object.keys(applied);
+  for (var j = 0; j < appliedKeys.length; j++) {
+    var k = appliedKeys[j];
+    if (seen[k]) continue;
+    seen[k] = true;
+    var role = String(applied[k] || 'none');
+    if (role !== 'none') out.push(String(k));
+  }
+  return out;
+}
+
+function syncRoleTargetFilter() {
+  if (!engine || !roleView) return [];
+  var rel = engine.setRoleChangeTrackFilter(roleChangedTrackKeys());
+  if (rel && rel.length) emitBytes(rel);
+  return rel || [];
+}
+
 function applyEnginePublication(res) {
   if (!res || !res.changed || !res.snapshot) return false;
   // ScoreSync 只给完整快照；唯一的目标构造/显示判定索引在 engine.setPublishedIndex 内。
-  var applied = engine.setPublishedIndex({ version: res.version, snapshot: res.snapshot });
+  var applied = false;
+  if (engine._indexRebuildPending && engine.scoreVersion === Number(res.version)) {
+    applied = engine.finishPublishedIndexes();
+  } else {
+    applied = engine.setPublishedIndex({ version: res.version, snapshot: res.snapshot });
+  }
   if (applied) {
     scoreStats.published++;
     uiDirty = true;
@@ -5842,7 +6735,16 @@ function requestCandidateScan() {
 
 function handleScoreResult(res, now, phaseAtCall) {
   if (!res) return;
+  syncRoleTargetFilter();
   var stats = res.stats || {};
+  var eligible = Number(stats.clipsEligible) || 0;
+  if (eligible > 0) {
+    var nextNormal = eligible > 1 ? SCORE_NORMAL_POLL_MS_MULTI : SCORE_NORMAL_POLL_MS_SINGLE;
+    if (nextNormal !== scoreNormalPollMs) {
+      scoreNormalPollMs = nextNormal;
+      if (scoreSync) scoreSync.options.normalPollMs = nextNormal;
+    }
+  }
   scoreStats.notesReads += Number(stats.notesReads) || 0;
   var errs = res.readErrors || [];
   if (errs.length) {
@@ -5850,21 +6752,30 @@ function handleScoreResult(res, now, phaseAtCall) {
     if (!scoreFailureSince) scoreFailureSince = now;
     enforceScoreFailureTimeout(now);
     scoreNextBatchAt = now + ((scoreSync && scoreSync.options.retryMs) || 300);
+    scoreDrainFast = false;
     return;
   }
   if (!res.complete) {
     // 一批尚未读完（非错误）：保留旧版本，下一轮优先补齐强制片段。
     scoreNextBatchAt = now + 100;
+    scoreDrainFast = false;
     return;
   }
   scoreFailureSince = 0;
   scoreErrorText = '';
   scoreNextBatchAt = 0;
+  scoreDrainFast = false;
   if (engine.autoSuspended) { engine.resumeAutomation(); uiDirty = true; }
   applyEnginePublication(res);
 
   if (roleBook && phaseAtCall === 'idle' && restorePhase === 'idle') {
-    if (res.identityChanged || !scoreInitialized) {
+    if (res.identityChanged && !res.tracksChanged && scoreInitialized && rolePendingCount() === 0) {
+      // 仅音符/片段内容变化、轨道与角色映射稳定且无未决记录：角色仍有效，
+      // 只有“刷新已绑定记录指纹并持久化”需要重算。把它与编辑发布/索引重建分开，
+      // 在下一空闲心跳执行；本轮仍立即发布谱面与索引。
+      roleRefreshPending = true;
+      roleRefreshDeferred++;
+    } else if (res.identityChanged || !scoreInitialized) {
       var before = appliedSig(roleView);
       var view = roleBook.reconcile(trackSnapshotArray());
       roleView = view;
@@ -5874,6 +6785,7 @@ function handleScoreResult(res, now, phaseAtCall) {
         scoreFollowup = true;
         uiDirty = true;
       }
+      syncRoleTargetFilter();
       // 未决记录不在这里重新加候选键；只有明确的刷新触发才开启下一轮核对。
       if (res.tracksChanged && rolePendingCount() > 0) requestCandidateScan();
       persistNow();
@@ -5884,6 +6796,10 @@ function handleScoreResult(res, now, phaseAtCall) {
     }
   } else if (res.tracksChanged && settingsSubscribed && restorePhase === 'idle') {
     sendTracks();
+  }
+  if (Number(stats.pollsPending) > 0) {
+    scoreNextBatchAt = now + SCORE_SYNC_POLL_FOLLOWUP_MS;
+    scoreDrainFast = true;
   }
   scoreInitialized = true;
 }
@@ -5896,26 +6812,62 @@ function enforceScoreFailureTimeout(now) {
   }
 }
 
+function flushPendingScoreResult() {
+  if (!pendingScoreResult) return false;
+  var p = pendingScoreResult;
+  pendingScoreResult = null;
+  handleScoreResult(p.res, p.now, p.phase);
+  return true;
+}
+
+/*
+ * 延后发布时，先在 engine.tick 之前只构造并切换调度目标（index.targets），
+ * 让本轮示范调度直接读新谱面；判定/窗口索引在同拍 engine.tick 之后完成。
+ * 这样既不会用旧谱面触发已失效的音符，也不会把整次索引重建挡在调度前。
+ */
+function preApplyPendingScoreTargets() {
+  if (!pendingScoreResult) return false;
+  var res = pendingScoreResult.res;
+  if (!res || !res.complete || !res.changed || !res.snapshot) return false;
+  return engine.applyPublishedTargets({ version: res.version, snapshot: res.snapshot });
+}
+
 /*
  * 驱动 ScoreSync 一次（元数据随每次调用重扫；音符按轮询/强制批次预算读取）。
  * 恢复顺序：meta（列轨）→ notes（一次性候选指纹核对）→ active（应用角色后首发）。
  * 普通同步只读取已绑定角色轨与显式候选；候选扫描完成即停。force 已移除：
  * 窗口重开/刷新只让这一次同步现在发生，不改变 notes 的轮询节奏。
  */
-function publishScoreNow(now) {
+function publishScoreNow(now, keepPollAnchor) {
   if (!initialized || !gateway) return null;
+  flushPendingScoreResult();
+  scoreSyncRanThisTick = true;
   scoreFollowup = false;
+  // 任何一次实际同步都已经使用当前角色，撤销停播无窗的角色同步相位。
+  roleSyncNotBefore = 0;
   if (!scoreSync) {
     scoreSync = new ScoreSync(gateway, {
       roles: roleView.applied || {},
       activePollMs: 300,
-      normalPollMs: 1900,
+      normalPollMs: scoreNormalPollMs,
       retryMs: 300,
-      metaDebounceMs: 300,
+      metaDebounceMs: SCORE_META_DEBOUNCE_MS,
       previewBeats: engine.settings.previewBeats,
       pastBeats: 1,
     });
     scoreInitialized = false;
+  }
+  var effectiveNormalPollMs = scoreNormalPollMs;
+  if (transport.valid && transport.playing && effectiveNormalPollMs > SCORE_PLAYING_NORMAL_POLL_MS) {
+    effectiveNormalPollMs = SCORE_PLAYING_NORMAL_POLL_MS;
+  }
+  if (scoreSync.options.normalPollMs !== effectiveNormalPollMs) {
+    scoreSync.options.normalPollMs = effectiveNormalPollMs;
+  }
+  var metaDebounce = ((transport.valid && transport.playing) || now < uiLeaseUntil)
+    ? SCORE_META_DEBOUNCE_MS : 0;
+  if (scoreSync.options.metaDebounceMs !== metaDebounce) {
+    scoreSync.options.metaDebounceMs = metaDebounce;
   }
   var t0 = nowMs();
   var phaseAtCall = restorePhase;
@@ -5926,9 +6878,10 @@ function publishScoreNow(now) {
     currentBeat: transport.valid ? transport.beat : 0,
     previewBeats: engine.settings.previewBeats,
     pastBeats: 1,
+    budgetMs: SCORE_SYNC_BUDGET_MS,
   };
   try {
-    gateway.beginRead();
+    gateway.beginRead(phaseAtCall === 'idle' && transport.valid && transport.playing && transport.loop);
     try {
       if (phaseAtCall === 'meta') {
         scoreSync.clearCandidateKeys();
@@ -5949,9 +6902,15 @@ function publishScoreNow(now) {
   }
   var dt = nowMs() - t0;
   scoreStats.lastMs = dt;
+  if (res && res.stats && res.stats.metaMs > scoreStats.metaMaxMs) scoreStats.metaMaxMs = res.stats.metaMs;
   if (dt > scoreStats.maxMs) scoreStats.maxMs = dt;
 
   var succeeded = res && res.complete && !(res.readErrors && res.readErrors.length);
+  // 读取期间宿主可能继续播放。只对新角色采样就绪拍，延迟发布也沿用这一拍。
+  if (succeeded && res.changed && transport.valid && transport.playing && engine.scheduler.wasPlaying) {
+    var joining = roleChangedTrackKeys(true);
+    if (joining.length) engine.scheduler.markTracksReady(joining, readSetNumber('current_song_time'));
+  }
   if (phaseAtCall === 'meta' && succeeded) {
     scoreSync.setCandidateKeys(nonPlayingMidiKeys());
     restorePhase = 'notes';
@@ -5961,6 +6920,7 @@ function publishScoreNow(now) {
     var view = roleBook.reconcile(trackSnapshotArray());
     roleView = view;
     scoreSync.setRoles(view.applied || {});
+    syncRoleTargetFilter();
     persistNow();
     if (settingsSubscribed) sendTracks();
     if (Object.keys(view.applied || {}).length) {
@@ -5972,8 +6932,28 @@ function publishScoreNow(now) {
   } else if (phaseAtCall === 'active' && succeeded) {
     restorePhase = 'idle';
   }
-  handleScoreResult(res, now, phaseAtCall);
-  lastScoreBatchAt = now;
+  if (res && res.complete && res.changed && scoreInitialized
+      && dt >= SCORE_PUBLICATION_DEFER_SYNC_MS) {
+    // 同步已用掉较多时间：先保留完整结果，下一拍再建索引/发布给引擎，
+    // 避免同一次心跳叠加成长阻塞。ScoreSync 已发布完整版本，不存在半成品。
+    pendingScoreResult = { res: res, now: now, phase: phaseAtCall };
+    scorePublicationDeferred++;
+    scoreNextBatchAt = 0;
+    scoreDrainFast = false;
+  } else {
+    handleScoreResult(res, now, phaseAtCall);
+  }
+  scoreNextDueAt = res && res.stats ? Number(res.stats.nextDueAt) || 0 : 0;
+  // 显式 UI 刷新/重开只重扫元数据；即使这次没读到到期音符，也不能推迟
+  // 普通音符轮询的下一次到期（否则编辑后开窗/刷新会把 2s 上限推到 2.4s+）。
+  if (!keepPollAnchor) {
+    lastScoreBatchAt = now;
+    var notesRead = res && res.stats ? Number(res.stats.notesReads) || 0 : 0;
+    var activeUiEmpty = now < uiLeaseUntil && notesRead === 0;
+    var playingEmpty = transport.valid && transport.playing && notesRead === 0;
+    // 窗租约早期空扫、播放中空扫只更新时间戳，不改普通轮询锚点；实际读到音符才算完成一次核对。
+    if (!activeUiEmpty && !playingEmpty) lastNormalPollAt = now;
+  }
   return res;
 }
 
@@ -5988,6 +6968,8 @@ function formatReadError(e) {
 function maybeSyncScores(now) {
   if (!initialized) return;
   if (scoreFollowup) {
+    if (roleSyncNotBefore > 0 && now < roleSyncNotBefore) return;
+    roleSyncNotBefore = 0;
     publishScoreNow(now);
     return;
   }
@@ -5997,15 +6979,33 @@ function maybeSyncScores(now) {
   }
   var interval = 180;
   var activeUi = now < uiLeaseUntil;
-  // 停播仍需满足轮询字段上限；1950ms 加主心跳粒度 ≤2s。
+  var playing = transport.valid && transport.playing;
+  var anchor = lastScoreBatchAt;
+  // 停播仍需满足轮询字段上限；主同步在普通轮询到期后 50ms 触发，
+  // 为 6ms 预算外尚未读完的片段（每拍至少读 1 个）留出补读与发布时间。
   // E1 单片段 10s 内核对 5 次（初始预热读取不计入该窗口）。
-  if (!(transport.valid && transport.playing)) interval = activeUi ? 400 : 1950;
+  if (!playing) {
+    interval = activeUi ? 400 : scoreNormalPollMs + SCORE_NORMAL_SYNC_MARGIN_MS;
+    // 停播空闲用普通轮询锚点，避免窗租约结束前最后一次 400ms 空扫把到期的音符再推后 1950ms。
+    if (!activeUi) anchor = lastNormalPollAt;
+  }
   if (!scoreInitialized) {
     // 首次同步通常已在 init/状态恢复中完成；这里兜底并限制等待。
     if (now - lastScoreBatchAt >= 100) publishScoreNow(now);
     return;
   }
-  if (now - lastScoreBatchAt >= interval) publishScoreNow(now);
+  if (playing && (gateway.notesChanged || (scoreNextDueAt > 0 && now >= scoreNextDueAt))) {
+    publishScoreNow(now);
+    return;
+  }
+  // 停播空闲有 ScoreSync 回报的最早到期时刻时按到期唤醒，不再依赖“上次空扫”
+  // 的粗粒度锚点；这样窗租约结束、播放→停播、显式刷新都不会把到期音符推后。
+  if (!playing && !activeUi && scoreNextDueAt > 0) {
+    // 与旧主节奏保留同样的 50ms 余量：单片段 10s 仍恰为 5 次核对，且给读取/发布留时间。
+    if (now >= scoreNextDueAt + SCORE_NORMAL_SYNC_MARGIN_MS) publishScoreNow(now);
+    return;
+  }
+  if (now - anchor >= interval) publishScoreNow(now);
 }
 
 // ---------------------------------------------------------------------------
@@ -6013,6 +7013,7 @@ function maybeSyncScores(now) {
 // ---------------------------------------------------------------------------
 
 function failTransport(now, detail) {
+  if (gateway) gateway.clearWatches();
   transportErrorText = detail || 'transport read failed';
   var wasValid = transport.valid;
   transport.valid = false;
@@ -6034,20 +7035,12 @@ function failTransport(now, detail) {
   windowDirty = true;
 }
 
-function loopKeyOf(tr) {
-  return tr.loop ? (tr.loopStart + ':' + tr.loopEnd) : 'off';
-}
-
 function pollTransport(now) {
   // 传输无效时只有显式 force（重开/重试）或退避到期才碰 LOM；
   // transport.failures 的连续失败会指数拉长间隔，恢复成功即清零。
   if (!transport.valid && !forceTransportRead && now < transportRetryAt) return false;
   var force = forceTransportRead || !playKnown || !transport.valid;
   forceTransportRead = false;
-  var prevBeat = transport.beat;
-  var prevBpm = transport.bpm;
-  var prevPlaying = transport.playing;
-  var prevLoopKey = loopKeyOf(transport);
 
   var observedPlaying = transport.playing;
   var needPlayState = !force && now - lastPlayStatePollAt >= PLAY_STATE_POLL_MS;
@@ -6126,6 +7119,12 @@ function pollTransport(now) {
 
   if (!force) temp.playing = observedPlaying;
 
+  // 直接比较采样字段，避免每个 5ms 心跳把拍位和循环边界反复转成字符串。
+  var loopChanged = temp.loop !== transport.loop || (temp.loop &&
+    (temp.loopStart !== transport.loopStart || temp.loopEnd !== transport.loopEnd));
+  if (loopChanged) windowDirty = true;
+  if (!transport.valid || loopChanged || temp.playing !== transport.playing
+      || temp.beat !== transport.beat || temp.bpm !== transport.bpm) uiDirty = true;
   transport.beat = temp.beat; transport.bpm = temp.bpm; transport.playing = temp.playing;
   transport.loop = temp.loop; transport.loopStart = temp.loopStart; transport.loopEnd = temp.loopEnd;
   transport.wallMs = temp.wallMs; transport.valid = true;
@@ -6134,13 +7133,10 @@ function pollTransport(now) {
   transportBackoffMs = 0;
   transportRetryAt = 0;
 
-  var loopChanged = prevLoopKey !== loopKeyOf(transport);
-  var changed = !prevPlaying !== !transport.playing || Math.abs(prevBeat - transport.beat) > 1e-12
-    || Math.abs(prevBpm - transport.bpm) > 1e-9 || loopChanged;
-  var sig = transport.beat + '|' + transport.bpm + '|' + (transport.playing ? 1 : 0) + '|' + loopKeyOf(transport);
-  if (sig !== lastTransportSignature) { lastTransportSignature = sig; changed = true; }
-  if (changed) { uiDirty = true; }
-  if (loopChanged) windowDirty = true;
+  if (gateway && gateway.observeLoop && (!transport.playing || !transport.loop)) {
+    gateway.clearWatches();
+    scoreNextDueAt = now;
+  }
   syncTimer();
   return true;
 }
@@ -6187,12 +7183,20 @@ function seqToWindowText(occ) {
   ];
 }
 
-function activeCarryIds() {
+function uiFrameIntervalMs() {
+  if (uiDegradeLevel >= 2) return UI_FRAME_MS_DEGRADED_2;
+  if (uiDegradeLevel >= 1) return UI_FRAME_MS_DEGRADED_1;
+  return UI_FRAME_MS;
+}
+
+function activeCarryIds(anchor) {
   var ids = [];
+  if (!transport.loop || anchor < transport.loopStart || anchor >= transport.loopEnd) return ids;
   try {
     var voices = engine.scheduler.getActiveVoices() || [];
     for (var i = 0; i < voices.length; i++) {
-      if (voices[i] && voices[i].targetId !== undefined && voices[i].targetId !== null) {
+      if (voices[i] && voices[i].onsetBeat < transport.loopStart - 1e-9
+          && voices[i].targetId !== undefined && voices[i].targetId !== null) {
         ids.push(String(voices[i].targetId));
       }
     }
@@ -6201,12 +7205,12 @@ function activeCarryIds() {
   return ids;
 }
 
-function buildWindow(anchorBeat, currentBeat) {
+function buildWindow(anchorBeat, carry) {
   var preview = engine.settings.previewBeats + UI_MARGIN_BEATS;
   // 经过区高度约为预览区的 1/4（4/8/16 拍 → 1/2/4 拍），再留 0.25 拍余量。
   var pastBeats = engine.settings.previewBeats * 0.25 + 0.25;
   // 循环激活前已经真实起音且调度器仍按住的长音，只保留本轮尾音；折返后不复活。
-  var loop = { enabled: transport.loop, start: transport.loopStart, end: transport.loopEnd, carry: activeCarryIds() };
+  var loop = { enabled: transport.loop, start: transport.loopStart, end: transport.loopEnd, carry: carry };
   var disp = engine.visibleIndex.queryDisplay(anchorBeat, preview, loop, { pastBeats: pastBeats });
   var occ = [];
   for (var i = 0; i < disp.occurrences.length; i++) occ.push(seqToWindowText(disp.occurrences[i]));
@@ -6224,10 +7228,10 @@ function buildWindow(anchorBeat, currentBeat) {
   };
 }
 
-function windowSignature(anchorBeat) {
+function windowSignature(anchorBeat, carry) {
   return [engine.scoreVersion, engine.visibleIndex.targets.length, engine.settings.previewBeats,
     transport.loop ? 1 : 0, round(transport.loopStart, 4), round(transport.loopEnd, 4),
-    activeCarryIds().join(','), anchorBeat].join('|');
+    carry.join(','), anchorBeat].join('|');
 }
 
 function buildUiSnapshot(now, currentWinId) {
@@ -6290,6 +7294,25 @@ function buildUiSnapshot(now, currentWinId) {
   };
 }
 
+function resetWindowCache() {
+  loopWindowIds.clear();
+  loopWindowSize = 0;
+  selectedWindowId = 0;
+}
+
+function canBufferFrames() {
+  if (bufferUnavailable || typeof MaxString !== 'function') return false;
+  if (frameBuffer) return true;
+  try {
+    frameBuffer = new MaxString('', '@name', ownerId + '-frame');
+    if (!frameBuffer.name) throw new Error('unnamed frame');
+    return true;
+  } catch (e) {
+    bufferUnavailable = true;
+    return false;
+  }
+}
+
 function pumpUi(now, force) {
   if (!uiLeaseActive(now)) {
     // 静止到期不等同于关窗。首次变化仅请求一次重绘，不排队、不发谱面。
@@ -6307,26 +7330,63 @@ function pumpUi(now, force) {
   }
   if (!uiDirty && !force) return;
   var currentBeat = transport.valid ? engine._estimateBeat(now) : transport.beat;
-  var anchor = Math.floor(currentBeat * 4 + 1e-9) / 4;
-  var sig = windowSignature(anchor);
-  if (windowDirty || sig !== lastWindowSig) {
-    var win = buildWindow(anchor, currentBeat);
+  // 已有两拍预读，每拍发一次完整窗口。小数循环边界必须切回对应的时间轴。
+  var anchor = Math.floor(currentBeat);
+  if (transport.loop && currentBeat >= transport.loopStart && currentBeat < transport.loopEnd) {
+    anchor = Math.max(anchor, transport.loopStart);
+  } else if (transport.loop && currentBeat >= transport.loopEnd) {
+    anchor = Math.max(anchor, transport.loopEnd);
+  }
+  var carry = activeCarryIds(anchor);
+  var sig = windowSignature(anchor, carry);
+  var buffered = canBufferFrames();
+  var reset = windowDirty || (uiPendingSeq > 0 && buffered);
+  if (reset) resetWindowCache();
+  var win = null;
+  if (reset || sig !== lastWindowSig) {
+    var cacheable = buffered && transport.loop && anchor >= transport.loopStart && anchor < transport.loopEnd;
+    if (cacheable && loopWindowIds.has(sig)) {
+      selectedWindowId = loopWindowIds.get(sig);
+      loopWindowHits++;
+    } else {
+      win = buildWindow(anchor, carry);
+      if (cacheable && win.occurrences.length <= 8192) {
+        if (loopWindowIds.size >= 32 || loopWindowSize + win.occurrences.length > 8192) {
+          resetWindowCache();
+          reset = true;
+        }
+        loopWindowIds.set(sig, win.id);
+        loopWindowSize += win.occurrences.length;
+      }
+      selectedWindowId = win.id;
+    }
     lastWindowSig = sig;
     windowDirty = false;
-    outlet(1, 'ylwin', JSON.stringify(win));
-    var previewId = win.id;
-  } else {
-    previewId = windowId;
   }
   uiSeq++;
   uiPendingSeq = uiSeq;
   uiPendingSince = now;
-  var snap = buildUiSnapshot(now, previewId);
-  outlet(1, 'ylsnap', JSON.stringify(snap));
+  var snap = buildUiSnapshot(now, selectedWindowId);
+  if (buffered) {
+    try {
+      frameBuffer.parse(JSON.stringify({ snap: snap, win: win, reset: reset }));
+      outlet(1, 'ylframe', frameBuffer.name, uiSeq);
+    } catch (e) {
+      bufferUnavailable = true;
+      buffered = false;
+      resetWindowCache();
+      win = buildWindow(anchor, carry);
+      selectedWindowId = snap.winId = win.id;
+    }
+  }
+  if (!buffered) {
+    if (win) outlet(1, 'ylwin', JSON.stringify(win));
+    outlet(1, 'ylsnap', JSON.stringify(snap));
+  }
   // hello 的一次性宽限期在真正发出帧后收回：窗口不 paint/ack 时最多一个租约周期即停推。
   if (uiLeaseUntil > now + UI_LEASE_MS) uiLeaseUntil = now + UI_LEASE_MS;
-  nextUiSendAt = now + (transport.valid && transport.playing ? UI_FRAME_MS : UI_FRAME_MS);
-  uiDirty = transport.valid && transport.playing;
+  nextUiSendAt = now + uiFrameIntervalMs();
+  uiDirty = windowDirty || (transport.valid && transport.playing);
   diagStats.uiFrames++;
   diagStats.lastUiAt = now;
 }
@@ -6337,6 +7397,14 @@ function sendDiag(now) {
   var active = engine.getActiveDemoVoices();
   var last = engine.lastJudgment || { kind: 'none' };
   var d = {
+    midiPath: midiPath === 1 ? 'direct' : 'arbitrated',
+    frameBuffer: !!frameBuffer && !bufferUnavailable, loopWindowHits: loopWindowHits,
+    watches: gateway ? gateway.noteWatches.size : 0, hostNoteReads: gateway ? gateway.notesCalls : 0,
+    hostNoteMaxMs: gateway ? gateway.hostNoteMaxMs : 0,
+    metaMaxMs: scoreStats.metaMaxMs, playingTicksOver25: diagStats.playingTicksOver25,
+    longestPlayingGap: diagStats.longestPlayingGap,
+    liveOn: engine.stats.liveNoteOn, liveOff: engine.stats.liveNoteOff,
+    feedbackErrors: engine.stats.feedbackErrors || 0, feedbackError: engine.lastFeedbackError || '',
     t: now, beat: round(transport.beat, 4), bpm: round(transport.bpm, 2), playing: transport.valid && transport.playing ? 1 : 0,
     loop: transport.loop ? 1 : 0, loopStart: round(transport.loopStart, 3), loopEnd: round(transport.loopEnd, 3),
     targets: engine.index.counts ? engine.index.counts.targets : 0, visible: engine.visibleTargets.length,
@@ -6352,6 +7420,18 @@ function sendDiag(now) {
     route: runtimeState, routeMessage: runtimeMessage, errors: scoreErrorText || transportErrorText || lastError || '',
     snapshots: scoreStats.published, schedulerGaps: engine.scheduler.stats.gaps || 0,
     pendingRoles: rolePendingCount(),
+    uiDegrade: uiDegradeLevel, uiPaintMs: round(uiPerfPaintMs, 1), uiFrameIntervalMs: uiFrameIntervalMs(),
+    uiPerfIntervalMs: round(uiPerfIntervalMs, 1), uiPerfReports: uiPerfReports,
+    scoreFastSkips: scoreSync ? scoreSync.counters.notesFastSkips : 0,
+    scoreParseSkips: scoreSync ? scoreSync.counters.notesParseSkips : 0,
+    scoreSlowReads: scoreSync ? scoreSync.counters.notesSlowReads : 0,
+    scoreSigBuilds: scoreSync ? scoreSync.counters.signatureBuilds : 0,
+    scorePublicationDeferred: scorePublicationDeferred,
+    scorePublicationPending: pendingScoreResult ? 1 : 0,
+    roleRefreshPending: roleRefreshPending ? 1 : 0,
+    roleRefreshDeferred: roleRefreshDeferred,
+    roleRefreshRuns: roleRefreshRuns,
+    roleRefreshMaxMs: round(roleRefreshMaxMs, 2),
   };
   outlet(1, 'yldiag', JSON.stringify(d));
 }
@@ -6405,7 +7485,7 @@ function cmdSettingsOpen(on) {
   sendTracks();
   // 打开设置时对未决候选做一次核对；完成后等待下次明确触发，不每轮重加。
   var now = nowMs();
-  if (requestCandidateScan()) publishScoreNow(now);
+  if (requestCandidateScan()) publishScoreNow(now, true);
 }
 
 function applyRolesJson(json) {
@@ -6414,6 +7494,10 @@ function applyRolesJson(json) {
   try { sel = typeof json === 'string' ? JSON.parse(json) : json; } catch (e) { return; }
   if (!Array.isArray(sel)) return;
   userTouched = true;
+  // 改角色前先落定上一轮完整结果：否则下一拍可能先预应用旧角色的目标，
+  // 在角色已经撤销/迁移后仍按旧角色触发 MIDI。落定后本命令内会立即用新角色再同步。
+  var hadPending = !!pendingScoreResult;
+  if (hadPending) flushPendingScoreResult();
   // 使用 ScoreSync 最近完整轨道快照（含 active track clips/notes），不额外读非参与轨。
   var view = roleBook.applyRoles(sel, trackSnapshotArray());
   roleView = view;
@@ -6422,13 +7506,26 @@ function applyRolesJson(json) {
     // 用户刚分配角色：立刻让待确认候选的 notes 进入一轮核对，完整发布后自动清空。
     scoreSync.setCandidateKeys(pendingCandidateKeys(view));
   }
+  syncRoleTargetFilter();
   restorePhase = 'idle';
+  roleRefreshPending = false;
   scoreNextBatchAt = 0;
+  scoreDrainFast = false;
   scoreFollowup = false;
   persistNow();
   sendTracks();
   uiDirty = true; windowDirty = true;
-  publishScoreNow(nowMs());
+  // 播放中、窗口活跃或刚落定过挂起结果时必须立即按新角色同步，保证下一拍
+  // engine.tick 前目标已切换。只有停播无窗且没有挂起结果的首次整轨同步
+  // 才让出一个 35ms 相位，用于单片段 1900+35ms 周期与 E1 10s 五次核对。
+  var now = nowMs();
+  if (hadPending || (transport.valid && transport.playing) || now < uiLeaseUntil) {
+    roleSyncNotBefore = 0;
+    publishScoreNow(now);
+  } else {
+    roleSyncNotBefore = now + 35;
+    scoreFollowup = true;
+  }
 }
 
 // 兼容旧测试与旧消息入口：单轨角色变更仍走整组应用（不猜测未列出的轨）。
@@ -6497,23 +7594,48 @@ function cmd() {
     retryRuntime(false);
     if (wasActive) {
       // 显式重试：传输立即取一次；仅确实有未决候选时开启一次候选核对。
-      if (requestCandidateScan()) publishScoreNow(nowMs());
+      if (requestCandidateScan()) publishScoreNow(nowMs(), true);
       uiDirty = true;
     }
     return;
   }
   if (op === 'uiHello') {
     var helloNow = nowMs();
+    // 新窗口/重建的 UI 上下文从正常档开始：清掉上一窗口遗留的降级限速，等新窗口重新报告。
+    uiDegradeLevel = 0;
+    uiPerfPaintMs = 0;
+    uiPerfIntervalMs = 0;
     if (runtimeState === 'active' && initialized && helloNow >= uiLeaseUntil) {
       forceTransportRead = true;
       pollTransport(helloNow);
       // 窗口重开只让元数据现在重扫一次；音符轮询节奏与强制读取批次保持原计划。
-      publishScoreNow(helloNow);
+      publishScoreNow(helloNow, true);
     }
     wakeUi(helloNow, true);
     return;
   }
+  if (op === 'uiFrameRetry') {
+    if (Number(args[1]) !== uiPendingSeq) return;
+    if (Number(args[2])) bufferUnavailable = true;
+    uiPendingSeq = 0;
+    windowDirty = uiDirty = true;
+    nextUiSendAt = 0;
+    return;
+  }
   if (op === 'uiAck') { uiAck(args[1]); return; }
+  if (op === 'uiPerf') {
+    // 浮窗只在降级级别变化时报告：等级、paint EWMA、帧间隔 EWMA。
+    var lvl = Number(args[1]);
+    uiDegradeLevel = lvl >= 2 ? 2 : (lvl >= 1 ? 1 : 0);
+    var pm = Number(args[2]);
+    var im = Number(args[3]);
+    if (isFinite(pm) && pm >= 0) uiPerfPaintMs = pm;
+    if (isFinite(im) && im >= 0) uiPerfIntervalMs = im;
+    uiPerfReports++;
+    nextUiSendAt = nowMs();
+    uiDirty = true;
+    return;
+  }
   if (op === 'settingsOpen') { cmdSettingsOpen(args[1]); return; }
   if (op === 'diag') {
     diagOpen = !!(args[1] === true || args[1] === 1 || args[1] === '1');
@@ -6527,21 +7649,26 @@ function cmd() {
     forceTransportRead = true;
     pollTransport(refreshNow);
     requestCandidateScan();
-    publishScoreNow(refreshNow);
+    publishScoreNow(refreshNow, true);
     uiDirty = true; windowDirty = true;
     return;
   }
   if (op === 'chart') { windowDirty = true; uiDirty = true; return; }
 }
 
-function msg_int(v) {
+function msg_int(v) { handleInput(v, emitBytes); }
+
+// 原生直通的观察副本只更新按键与判定。即使开关刚变，也不重发排队中的副本。
+function ylObserved(v) { handleInput(v, observeOnly); }
+function observeOnly() {}
+
+function handleInput(v, send) {
   if (typeof v !== 'number') return;
   if (v < 0 || v > 255) return;
   var now = nowMs();
   var beforeOn = engine.stats.liveNoteOn;
   var beforeOff = engine.stats.liveNoteOff;
-  var out = engine.handleLiveByte(v, now);
-  emitBytes(out);
+  engine.handleLiveByte(v, now, send);
   // CC/弯音/触后/未完成的数据字节不改变可见状态；只有算作音符按下/松开的
   // 完整 MIDI 消息才使 UI 脏，并启动停播时的余光/淡出尾帧。
   if (engine.stats.liveNoteOn !== beforeOn || engine.stats.liveNoteOff !== beforeOff) {
@@ -6560,16 +7687,58 @@ function panic() { cmd('panic'); }
 
 function finishTick(now, t0) {
   var dt = now - t0;
+  if (transport.valid && transport.playing) {
+    if (diagStats.lastPlayingTick !== null) {
+      var gap = t0 - diagStats.lastPlayingTick;
+      if (gap > 25) diagStats.playingTicksOver25++;
+      if (gap > diagStats.longestPlayingGap) diagStats.longestPlayingGap = gap;
+    }
+    diagStats.lastPlayingTick = t0;
+  } else {
+    diagStats.lastPlayingTick = null;
+  }
   diagStats.ticks++;
   diagStats.tickSumMs += dt;
   if (dt > diagStats.tickMaxMs) diagStats.tickMaxMs = dt;
 }
 
+function runDeferredRoleRefresh() {
+  if (!roleRefreshPending || !initialized || !roleBook) return;
+  roleRefreshPending = false;
+  var started = nowMs();
+  var before = appliedSig(roleView);
+  var view = roleBook.reconcile(trackSnapshotArray());
+  roleView = view;
+  syncRoleTargetFilter();
+  var after = appliedSig(view);
+  if (after !== before) {
+    if (scoreSync) scoreSync.setRoles(view.applied || {});
+    scoreFollowup = true;
+    uiDirty = true;
+  }
+  persistNow();
+  if (settingsSubscribed) sendTracks();
+  var ms = nowMs() - started;
+  roleRefreshRuns++;
+  if (ms > roleRefreshMaxMs) roleRefreshMaxMs = ms;
+}
+
 function bang() {
   if (runtimeState !== 'active' || !initialized) return;
-  var t0 = nowMs();
-  var renew = runtimeGuard.renew(t0);
+  var hadPending = !!pendingScoreResult;
+  // 上次改谱留下的身份指纹刷新优先占一个空闲拍：即使轮询持续有到期片段，
+  // 也先暂停一次谱面同步完成指纹/持久化，避免刷新被饱和轮询无限推迟。
+  var rolePriority = roleRefreshPending && !hadPending;
+  var pendingFlushed = false;
+  scoreSyncRanThisTick = false;
+  var tickStart = nowMs();
+  var renew = runtimeGuard.renew(tickStart);
   if (renew.revoked) {
+    // 在判定为重复/不可用并停表之前，先把上拍完整结果与待刷新指纹落定；
+    // 之后不再触发持久化或轨道消息，避免重复设备写状态。
+    if (hadPending) flushPendingScoreResult();
+    if (roleRefreshPending && roleBook) runDeferredRoleRefresh();
+    if (gateway) gateway.clearWatches();
     var rel = engine.transportLost('ownership_lost');
     emitBytes(rel);
     engine.deferAutoUntilNextStart();
@@ -6578,10 +7747,25 @@ function bang() {
     playKnown = false;
     setRuntimeState(renew.state === 'duplicate' ? 'duplicate' : 'unavailable', '');
     setTimer(0);
-    finishTick(t0, t0);
+    finishTick(tickStart, tickStart);
     return;
   }
+  // 新谱面必须在本拍调度前切换调度目标（index.targets）；判定/窗口索引在
+  // engine.tick 之后完成，因此既不会触发旧音符，也不把整次重建压在调度前。
+  if (hadPending) preApplyPendingScoreTargets();
+  var t0 = nowMs();
   var polled = pollTransport(t0);
+  if (polled && roleSyncNotBefore > 0
+    && ((transport.valid && transport.playing) || t0 < uiLeaseUntil)) {
+    // 停播无窗的角色相位等待期间开始播放/打开窗口：取消等待，并在
+    // engine.tick 前用新角色同步（结果过重时也先预切换目标），绝不按旧角色发声。
+    roleSyncNotBefore = 0;
+    publishScoreNow(t0);
+    if (pendingScoreResult) {
+      preApplyPendingScoreTargets();
+      hadPending = true;
+    }
+  }
   if (polled) {
     if (transport.valid) {
       var bytes = engine.tick({
@@ -6589,9 +7773,18 @@ function bang() {
         wallMs: t0, loop: transport.loop, loopStart: transport.loopStart, loopEnd: transport.loopEnd, valid: true,
       });
       emitBytes(bytes);
+      if (midiPath === 2) syncMidiPath();
       if (transport.playing) uiDirty = true;
     }
-    maybeSyncScores(t0);
+    // 调度已使用本拍切换后的新目标；此刻完成判定/窗口索引与发布记账。
+    if (hadPending) {
+      pendingFlushed = flushPendingScoreResult();
+      if (pendingFlushed) scoreSyncRanThisTick = true;
+    }
+    if (!pendingFlushed && !rolePriority) maybeSyncScores(t0);
+  } else if (hadPending) {
+    pendingFlushed = flushPendingScoreResult();
+    if (pendingFlushed) scoreSyncRanThisTick = true;
   }
   // 已记录的快照读取持续失败不依赖本轮传输是否成功，满 1s 必须挂起自动声部。
   enforceScoreFailureTimeout(t0);
@@ -6599,7 +7792,11 @@ function bang() {
   if (t0 < feedbackTailUntil && t0 < uiLeaseUntil) uiDirty = true;
   pumpUi(t0);
   sendDiag(t0);
-  finishTick(nowMs(), t0);
+  // 指纹/持久身份刷新与改谱发布分拍执行：本拍若已做谱面同步则留到下一空闲心跳。
+  if (roleRefreshPending && !scoreSyncRanThisTick) runDeferredRoleRefresh();
+  // 普通轮询补读状态变化后立即收/放慢心跳，不等下一次传输轮询。
+  syncTimer();
+  finishTick(nowMs(), tickStart);
 }
 
 if (typeof module !== 'undefined' && module.exports) {

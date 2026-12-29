@@ -1,0 +1,53 @@
+{
+  "node": "v24.22.3",
+  "core": "1ed712406ed4321372c23c12e4c14bf07b413d3de47ecae11c37f629274833c5",
+  "ui": "8ea52435816af05c93f64151ca3fd2218c114b9392b0cb73c27b81f63135e4b5",
+  "results": [
+    {
+      "demo": false,
+      "reads": 20,
+      "parsed": 20,
+      "windows": 48,
+      "windowBytes": 579805,
+      "paint": 400,
+      "fillStroke": 431990,
+      "labels": 43861,
+      "blocks": 48907,
+      "tickMs": {
+        "p50": 0.022,
+        "p99": 8.267,
+        "max": 9.32
+      },
+      "uiMessageAndPaintMs": {
+        "p50": 0.978,
+        "p99": 1.654,
+        "max": 1.77
+      },
+      "liveOns": 360,
+      "liveOffs": 360
+    },
+    {
+      "demo": true,
+      "reads": 20,
+      "parsed": 20,
+      "windows": 288,
+      "windowBytes": 3479067,
+      "paint": 400,
+      "fillStroke": 431990,
+      "labels": 43861,
+      "blocks": 48907,
+      "tickMs": {
+        "p50": 0.027,
+        "p99": 8.38,
+        "max": 15.452
+      },
+      "uiMessageAndPaintMs": {
+        "p50": 1.403,
+        "p99": 1.853,
+        "max": 4.412
+      },
+      "liveOns": 360,
+      "liveOffs": 360
+    }
+  ]
+}

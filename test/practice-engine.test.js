@@ -284,3 +284,35 @@ test('谱面变化同步：删除活动目标后下一次轮询释放，不保�
   assert.deepEqual(out, [0x80, 60, 0]);
   assert.deepEqual(e.getActiveDemoVoices().map(v => v.targetId), ['LH/c/B/0']);
 });
+
+test('P0-04 轨道插入/重排后角色过滤按稳定 trackKey 匹配，不误杀未变声部', () => {
+  const baseTracks = [
+    track('Piano', 'none', []),
+    track('201', 'left', [clip('c', 0, 8, [note(48, 0.7, 2, { note_id: 'L1' })])]),
+    track('202', 'right', [clip('r', 0, 8, [note(64, 0.3, 2, { note_id: 'R1' })])]),
+  ];
+  const e = new PracticeEngine({ settings: { demoOn: true } });
+  e.setArrangementSnapshot(snapshot(baseTracks));
+  playStart(e, null, 0);
+  e.tick(trAt(0.6, true)); // RH 64 起音
+  e.tick(trAt(0.71, true)); // LH 48 起音
+  assert.deepEqual(Array.from(e.getActiveDemoVoices(), (v) => v.pitch).sort(), [48, 64]);
+
+  // 轨道插入空轨后快照顺序/下标改变，但 trackKey 仍是 201/202。
+  const reordered = [
+    track('Piano', 'none', []),
+    track('203', 'none', []),
+    track('201', 'left', [clip('c', 0, 8, [note(48, 0.7, 2, { note_id: 'L1' })])]),
+    track('202', 'right', [clip('r', 0, 8, [note(64, 0.3, 2, { note_id: 'R1' })])]),
+  ];
+  e.setArrangementSnapshot(snapshot(reordered));
+  assert.deepEqual(Array.from(e.getActiveDemoVoices(), (v) => v.trackKey).sort(), ['201', '202'],
+    '重排后活动 voice 仍按稳定 trackKey 标识');
+
+  // 新轨 203 的角色变化不应匹配到旧下标 1 的 LH 长音。
+  assert.deepEqual(e.setRoleChangeTrackFilter(['203']), []);
+  assert.deepEqual(Array.from(e.getActiveDemoVoices(), (v) => v.pitch).sort(), [48, 64]);
+  // 真正变化的是 LH 时，即使它已移到下标 2，也只在命令时释放 48。
+  assert.deepEqual(e.setRoleChangeTrackFilter(['201']), [0x80, 48, 0]);
+  assert.deepEqual(Array.from(e.getActiveDemoVoices(), (v) => v.pitch), [64]);
+});

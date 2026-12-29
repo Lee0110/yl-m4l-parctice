@@ -15,7 +15,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const build = spawnSync(process.execPath, [path.join(ROOT, 'tools', 'build.mjs')], {
+const buildArgs = [path.join(ROOT, 'tools', 'build.mjs')];
+if (process.argv.includes('--loop')) buildArgs.push('--loop');
+else if (process.argv.includes('--candidate')) buildArgs.push('--candidate');
+const build = spawnSync(process.execPath, buildArgs, {
   cwd: ROOT,
   stdio: 'inherit',
 });

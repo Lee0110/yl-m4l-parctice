@@ -35,6 +35,8 @@ var VM_TRAIL_MS = 520;
 var VM_MAX_EXTRAPOLATE_MS = 400;
 var VM_MATCH_BEAT_TOL = 1e-4; // sustain/trail 与 occurrence 起止拍匹配容差（核心快照拍位保留 5 位小数）
 var VM_ROLE_ORDER = ['left', 'right', 'unsplit'];
+// 模块私有 token：只有 uiNormOccurrence 规范化后的对象才带这个引用（JSON 无法伪造）。
+var VM_READY_TOKEN = {};
 
 var WHITE_PCS = [0, 2, 4, 5, 7, 9, 11];
 var BLACK_PCS = [1, 3, 6, 8, 10];
@@ -144,6 +146,8 @@ function vmClearCaches() {
 
 function vmNormalizeOccurrence(raw, index) {
   if (!raw) return null;
+  // UI（uiNormOccurrence）与视图共用同一规范化口径：带私有 token 的对象直接复用，避免逐帧重建。
+  if (!Array.isArray(raw) && typeof raw === 'object' && raw._vmReady === VM_READY_TOKEN) return raw;
   var id, visualId, pitch, onsetBeat, endBeat, role, velocity, isPreviewCopy, roundIndex;
   var baseOnsetBeat = NaN, baseEndBeat = NaN;
   if (Array.isArray(raw)) {
@@ -233,6 +237,44 @@ function vmSameTarget(rec, block) {
   return true;
 }
 
+// UI 窗口在下一条 ylwin 前保持不变，连奏关系只需计算一次。
+// 模块调用者仍可逐帧传入可变数组，此时从本次规范化结果重新计算。
+function vmPrepareWindow(occurrences) {
+  // 同音连奏：若一个出现结束于另一个同音出现的起音，渲染时在边界各收 1px 留可见间隙。
+  // 同音连奏边界索引：按 1e-6 量化为桶，查询时检查相邻 3 个桶并做精确 |a-b|<=1e-6 比较，
+  // 与旧实现的逐项扫描判定完全等价（跨半格边界也不会漏判），同时避免 O(k²) 扫描。
+  var onsetBuckets = {};
+  var endBuckets = {};
+  function addBucket(map, key, beat) {
+    var arr = map[key];
+    if (!arr) { arr = []; map[key] = arr; }
+    arr.push(beat);
+  }
+  function hasWithin(map, pitch, beat) {
+    var k = Math.round(beat * 1e6);
+    for (var d = -1; d <= 1; d++) {
+      var arr = map[pitch + '|' + (k + d)];
+      if (!arr) continue;
+      for (var ai = 0; ai < arr.length; ai++) {
+        if (Math.abs(arr[ai] - beat) <= 1e-6) return true;
+      }
+    }
+    return false;
+  }
+  for (var ti = 0; ti < occurrences.length; ti++) {
+    var to = occurrences[ti];
+    addBucket(onsetBuckets, to.pitch + '|' + Math.round(to.onsetBeat * 1e6), to.onsetBeat);
+    addBucket(endBuckets, to.pitch + '|' + Math.round(to.endBeat * 1e6), to.endBeat);
+  }
+  var gaps = [];
+  for (var i = 0; i < occurrences.length; i++) {
+    var occ = occurrences[i];
+    gaps.push((hasWithin(onsetBuckets, occ.pitch, occ.endBeat) ? 1 : 0)
+      | (hasWithin(endBuckets, occ.pitch, occ.onsetBeat) ? 2 : 0));
+  }
+  return { token: VM_READY_TOKEN, occurrences: occurrences, gaps: gaps };
+}
+
 /*
  * 构建演奏区视图（瀑布 + 经过区 + 键盘 + 网格 + 循环标记 + 持续重合/余光 + 越界提示）。
  *
@@ -291,21 +333,20 @@ function buildPracticeView(input) {
 
   // ---- 目标键框：当前与预览内要用到的键（过去音不留框），左右角色有序 ----
   var rawOcc = Array.isArray(input.occurrences) ? input.occurrences : [];
-  var occurrences = [];
-  for (var oi = 0; oi < rawOcc.length; oi++) {
-    var no = vmNormalizeOccurrence(rawOcc[oi], oi);
-    if (no) occurrences.push(no);
+  var prepared = input.preparedWindow;
+  var occurrences = rawOcc;
+  if (!prepared || prepared.token !== VM_READY_TOKEN || prepared.occurrences !== rawOcc) {
+    occurrences = [];
+    for (var oi = 0; oi < rawOcc.length; oi++) {
+      var no = vmNormalizeOccurrence(rawOcc[oi], oi);
+      if (no) occurrences.push(no);
+    }
+    prepared = vmPrepareWindow(occurrences);
   }
   var targetRoles = {};
   var roleFlags = {};
-  // 同音连奏：若一个出现结束于另一个同音出现的起音，渲染时在边界各收 1px 留可见间隙。
-  var onsetsByPitch = {};
-  var endsByPitch = {};
   for (var ti = 0; ti < occurrences.length; ti++) {
     var to = occurrences[ti];
-    if (!onsetsByPitch[to.pitch]) { onsetsByPitch[to.pitch] = []; endsByPitch[to.pitch] = []; }
-    onsetsByPitch[to.pitch].push(to.onsetBeat);
-    endsByPitch[to.pitch].push(to.endBeat);
     if (!(to.endBeat > currentBeat + 1e-9)) continue;                       // 已结束的过去音不留框
     if (!(to.onsetBeat < currentBeat + previewBeats - 1e-9)) continue;      // 预览窗口之外
     if (!keyboard.keysByPitch[to.pitch]) continue;
@@ -331,15 +372,8 @@ function buildPracticeView(input) {
     var yEnd = judgementY - (occ.endBeat - currentBeat) * ppb;      // 上沿（结束）
     var yOnset = judgementY - (occ.onsetBeat - currentBeat) * ppb;  // 下沿（起音）
     // 同音连奏相邻边界（前一个 end == 后一个 onset）各收 1px，形成可见间隙。
-    var samePitchOnsets = onsetsByPitch[occ.pitch] || [];
-    var samePitchEnds = endsByPitch[occ.pitch] || [];
-    var gapTop = 0, gapBottom = 0;
-    for (var gi2 = 0; gi2 < samePitchOnsets.length; gi2++) {
-      if (Math.abs(samePitchOnsets[gi2] - occ.endBeat) <= 1e-6) { gapTop = 1; break; }
-    }
-    for (var gj2 = 0; gj2 < samePitchEnds.length; gj2++) {
-      if (Math.abs(samePitchEnds[gj2] - occ.onsetBeat) <= 1e-6) { gapBottom = 1; break; }
-    }
+    var gapTop = prepared.gaps[bi] & 1;
+    var gapBottom = (prepared.gaps[bi] >> 1) & 1;
     if (gapTop || gapBottom) {
       var adjEnd = yEnd + gapTop;
       var adjOnset = yOnset - gapBottom;
@@ -464,10 +498,15 @@ function buildPracticeView(input) {
     beats.push({ beat: b, y: by, isBar: isBar });
     if (isBar) barLabels.push({ beat: b, y: by, bar: Math.floor(b / beatsPerBar) + 1, text: String(Math.floor(b / beatsPerBar) + 1) });
   }
-  var verticals = [];
-  for (var vi = 0; vi < keyboard.whiteKeys.length; vi++) {
-    var vk = keyboard.whiteKeys[vi];
-    verticals.push({ x: vk.x, pitch: vk.pitch, octave: vk.pitch % 12 === 0 });
+  var verticals = keyboard._verticals;
+  if (!verticals) {
+    verticals = [];
+    for (var vi = 0; vi < keyboard.whiteKeys.length; vi++) {
+      var vk = keyboard.whiteKeys[vi];
+      verticals.push({ x: vk.x, pitch: vk.pitch, octave: vk.pitch % 12 === 0 });
+    }
+    try { Object.defineProperty(keyboard, '_verticals', { value: verticals, enumerable: false }); }
+    catch (e) { /* 缓存失败只影响重算，不改变输出 */ }
   }
 
   // ---- 循环折返：紫色虚线；后续轮次降低明度；只给最近的折返点铺一次字 ----
@@ -676,5 +715,6 @@ if (typeof module !== 'undefined' && module.exports) {
     vmDisplayBeat: vmDisplayBeat,
     vmComputeFeedback: vmComputeFeedback,
     clearCaches: vmClearCaches,
+    VM_READY_TOKEN: VM_READY_TOKEN,
   };
 }

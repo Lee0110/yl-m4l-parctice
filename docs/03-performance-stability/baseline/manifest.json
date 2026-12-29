@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "inputs": {
+    "src/core/engine.js": "ca0ecf53fc5a9abfe69e54cbd8078ac3633875b4f725b5ee6d1935fff9b21d4b",
+    "src/core/judge.js": "b89a1765247eba63fc3298983c329cdd20f63e95f4637505875f30ed5cc140fc",
+    "src/core/lom-gateway.js": "acafce75e1d6f288f7edc967f26455bbcac73b4d602515c9b5fa881fb526b7f6",
+    "src/core/lom-snapshot.js": "5dffc5c4cff1481a4cf34c46a19cab6707f92f219083dbb0419998610d951cd5",
+    "src/core/max-core.js": "9bb11dced682af7924897654185fdd518f1b8c6cf6146f05aa134d6738d7e39f",
+    "src/core/policy.js": "77754a34e4ba10df2905c5f1797b7df3b577ccea4e552df50787ea0dadbbdfef",
+    "src/core/practice-engine.js": "319c961de2fc250b9a8c3293efaaa0502389cf4b56fe9d4ad0ae11000a2c5284",
+    "src/core/runtime-guard.js": "d76c776752c1afa5ff879e9fde12bdcfc2c923bcd84e026bff93e79f09b00bf5",
+    "src/core/scheduler.js": "93cc303a7b66fba7c9d3b9a63c15a75cfc60b618cd96bb528927babecc358b50",
+    "src/core/score-sync.js": "acb84cca52da6609391551129aa02638067813cd423263164da4d71915ca1cfb",
+    "src/core/score.js": "f43c2980b1abb6f7531dfd570483a1229c686f0fe4615a16e84bd0330f7184f2",
+    "src/core/settings-state.js": "b9a048f1eda0bedc7f1d196c83246028ea30c3d6ea7eca2952f28789ef59bdd7",
+    "src/core/target-index.js": "c88f782fc7adccfd02d517eda53496aa080857c356e18d2d7173dd353668050e",
+    "src/core/view-model.js": "8a4ee40a93fb07b7bae4417a361eebcf2c3e21ae34688ad355836eb8365125ab",
+    "src/ui/practice-ui.js": "3a83a731f35c48c45f16142519593efbb53fa7895223fc932709872592673d16",
+    "tools/build.mjs": "0a5805cb025553d4f24cc53920949a77b1fea4454ceaed6a37e756fc5879ef9c",
+    "package.json": "4462763b50bf7febf8eea2851c1225a5ef4a084e51d6da4ecab1896521632154"
+  },
+  "outputs": {
+    "build/core.bundle.js": "615ff3a9a1e5ac4b65f8bef7dc43fc470219c7c348754c9ecd4c379fdc65a1ff",
+    "build/ui.bundle.js": "a76d4e32e687c9e0b0b5934e0f791a33faa9ef9fa5610854613dfdd4e9277758",
+    "build/YL-Practice.maxpat": "5434fd8fe89837257a02d91ecadd30ccbd7db0a146013ff51c3dcb0e3a803659",
+    "dist/YL-Practice.amxd": "5a06e33bde2b8914eac6fc773183c87851770a6114682422f12c63a58e8ec486"
+  },
+  "amxdSize": 379743,
+  "maxpatChars": 351071
+}

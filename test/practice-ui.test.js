@@ -1799,3 +1799,64 @@ test('窗口重开/长间隔兜底：重新 uiHello 或相邻快照间隔过大�
     assert.equal(view.blocks.find(b => b.id === 'tA').trailAlpha, 0);
   }
 });
+
+test('密集窗口复用连奏边界，批量路径与逐块绘制的矩形、颜色、标签一致', () => {
+  const occurrences = Array.from({ length: 240 }, (_, i) => {
+    const start = 3 + i / 30;
+    return [i, i, 48 + i % 24, start, start + (i % 3 ? 0.8 : 0.07), i % 2 ? 'left' : 'right', 90, i % 7 === 0, 0];
+  });
+  function render(batch, level) {
+    const { context: ui, g } = loadUi();
+    let calls = 0, rects = [];
+    const fill = g.fill.bind(g);
+    const rect = g.rectangle.bind(g);
+    if (batch) {
+      g.new_path = () => { rects = []; };
+      g.rectangle = (...args) => { rects.push(args); rect(...args); };
+      g.stroke = () => { rects = []; };
+    }
+    g.fill = () => {
+      calls++;
+      if (!rects.length) fill();
+      for (const r of rects) { rect(...r); fill(); }
+      rects = [];
+    };
+    feedWin(ui, baseWin({ occurrences }));
+    const cache = ui.winData.prepared;
+    feed(ui, baseSnap({ livePitches: [48, 61, 72] }));
+    ui.uiDegradeLevel = level;
+    ui.paint();
+    feed(ui, baseSnap({ seq: 2, beat: 4.05 }));
+    ui.paint();
+    assert.equal(ui.winData.prepared, cache);
+    assert.ok(cache.gaps.some(gap => gap > 0));
+    feedWin(ui, baseWin({ id: 2 }));
+    assert.notEqual(ui.winData.prepared, cache);
+    const ops = g.fills.map(op => JSON.stringify(op, (_, v) => typeof v === 'number' ? +v.toFixed(6) : v)).sort();
+    return { calls, ops, texts: g.texts };
+  }
+  for (const level of [0, 1, 2]) {
+    const individual = render(false, level);
+    const batch = render(true, level);
+    assert.ok(batch.calls < individual.calls);
+    assert.deepEqual(batch.texts, individual.texts);
+    assert.deepEqual(batch.ops, individual.ops);
+  }
+});
+
+test('诊断汇总保留播放卡顿计数，停播间隔与窗口重开不产生假慢帧', () => {
+  const { context: ui } = loadUi();
+  feed(ui, baseSnap());
+  ui.uiRecordPaint(1000, 2);
+  ui.uiRecordPaint(1068, 7);
+  feed(ui, baseSnap({ playing: 0 }));
+  ui.uiRecordPaint(1400, 1);
+  ui.yldiag(JSON.stringify({ midiPath: 'direct', liveOn: 3, liveOff: 3, maxScoreMs: 14, schedulerGaps: 0, feedbackErrors: 0 }));
+  const lines = ui.uiDiagLines().join('\n');
+  assert.match(lines, /直通.*按下 3 .*松开 3/);
+  assert.match(lines, /1 \/ 1 .*最长 68 ms/);
+  assert.match(lines, /绘制峰值 7 ms .*读谱峰值 14 ms/);
+  ui.uiPerfResetOnReconnect();
+  assert.equal(ui.uiPerf.slowIntervals, 0);
+  assert.equal(ui.uiPerf.maxIntervalMs, 0);
+});

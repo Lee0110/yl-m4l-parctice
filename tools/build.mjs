@@ -26,6 +26,8 @@ const DIST = path.join(ROOT, 'dist');
 
 const DEVICE_TITLE = 'YL 练琴';
 const DEVICE_FILE = 'YL-Practice';
+const suffix = process.argv.includes('--loop') ? '-Loop' : (process.argv.includes('--candidate') ? '-LowLatency' : '');
+const AMXD_FILE = DEVICE_FILE + suffix + '.amxd';
 const APP_VERSION = { major: 9, minor: 1, revision: 4, architecture: 'x64', modernui: 1 };
 
 function read(file) {
@@ -326,6 +328,18 @@ function buildDevicePatcher(coreCode, uiCode) {
   const midiin = newobj('midiin', [40.0, 60.0, 50.0, 22.0], { outlettype: ['int'], numoutlets: 1 });
   const core = embeddedV8(coreCode, [160.0, 60.0, 180.0, 22.0], 5, 1);
   const midiout = newobj('midiout', [420.0, 60.0, 54.0, 22.0], { numinlets: 1, numoutlets: 0, outlettype: [] });
+  // gate 1：先直达 midiout，再把带标记的副本送往判定；gate 2：示范/伴弹需要同音仲裁。
+  // 进入仲裁立即生效，退出等下一个显式状态字节，避免 running status 接到自动音后面。
+  const pair = { numinlets: 1, numoutlets: 2, outlettype: ['int', 'int'] };
+  const dispatch = newobj('t i i', [40, 410, 45, 22], pair);
+  const status = newobj('split 128 247', [120, 410, 88, 22], { ...pair, numinlets: 3 });
+  const recall = newobj('t b', [225, 410, 35, 22], { numinlets: 1, numoutlets: 1, outlettype: ['bang'] });
+  const mode = newobj('i 1', [280, 410, 35, 22], { numinlets: 2, numoutlets: 1, outlettype: ['int'] });
+  const immediate = newobj('split 2 2', [350, 410, 62, 22], { ...pair, numinlets: 3 });
+  const request = newobj('t i i', [440, 410, 45, 22], pair);
+  const pathGate = newobj('gate 2 1', [40, 455, 60, 22], { numinlets: 2, numoutlets: 2, outlettype: ['', ''] });
+  const direct = newobj('t i i', [40, 500, 45, 22], pair);
+  const observe = newobj('prepend ylObserved', [120, 500, 145, 22], { numinlets: 1, numoutlets: 1 });
   const sUi = newobj('s ---yl_ui', [420.0, 100.0, 90.0, 22.0], { numinlets: 1, numoutlets: 0, outlettype: [] });
   const metro = newobj('metro 5', [160.0, 110.0, 70.0, 22.0], { numinlets: 2, numoutlets: 1, outlettype: ['bang'] });
   const thisDevice = newobj('live.thisdevice', [160.0, 150.0, 86.0, 22.0], {
@@ -363,8 +377,8 @@ function buildDevicePatcher(coreCode, uiCode) {
   const prependState = newobj('prepend ylState', [260.0, 270.0, 130.0, 22.0], { numinlets: 1, numoutlets: 1 });
 
   // Device-panel routing: core outlet 4 -> ylRoute/ylDemo/ylOpen.
-  const routeDev = newobj('route ylRoute ylDemo ylOpen', [40.0, 350.0, 210.0, 22.0], {
-    numinlets: 1, numoutlets: 3, outlettype: ['', '', ''],
+  const routeDev = newobj('route ylRoute ylDemo ylOpen ylMidiPath', [40.0, 350.0, 270.0, 22.0], {
+    numinlets: 1, numoutlets: 5, outlettype: ['', '', '', '', ''],
   });
 
   // --- window opening chain ---
@@ -392,12 +406,27 @@ function buildDevicePatcher(coreCode, uiCode) {
   const panicMsg = msgbox('cmd panic', [640.0, 100.0, 120.0, 22.0]);
 
   patcher.boxes = [midiin, core, midiout, sUi, metro, thisDevice, initMsg,
+    dispatch, status, recall, mode, immediate, request, pathGate, direct, observe,
     enabledSel, hostOffMsg, hostOnMsg, closeBang, hostCloseMsg, rCmd,
     pattr, pattrStorage, prependState, routeDev, pcontrol, winBox,
     openBtn, demoBtn, panicBtn, routeLabel, openMsg, demoMsg, panicMsg].map(function (b) { return { box: b }; });
 
   patcher.lines = [
-    patchline(midiin.id, 0, core.id, 0),
+    patchline(midiin.id, 0, dispatch.id, 0),
+    patchline(dispatch.id, 1, status.id, 0),
+    patchline(status.id, 0, recall.id, 0),
+    patchline(recall.id, 0, mode.id, 0),
+    patchline(mode.id, 0, pathGate.id, 0),
+    patchline(routeDev.id, 3, request.id, 0),
+    patchline(request.id, 1, mode.id, 1),
+    patchline(request.id, 0, immediate.id, 0),
+    patchline(immediate.id, 0, pathGate.id, 0),
+    patchline(dispatch.id, 0, pathGate.id, 1),
+    patchline(pathGate.id, 0, direct.id, 0),
+    patchline(direct.id, 1, midiout.id, 0),
+    patchline(direct.id, 0, observe.id, 0),
+    patchline(observe.id, 0, core.id, 0),
+    patchline(pathGate.id, 1, core.id, 0),
     patchline(core.id, 0, midiout.id, 0),
     patchline(core.id, 1, sUi.id, 0),
     patchline(core.id, 2, metro.id, 0),
@@ -476,7 +505,7 @@ function main() {
   const maxpat = JSON.stringify({ patcher: patcher }, null, '\t') + '\n';
   fs.writeFileSync(path.join(BUILD, DEVICE_FILE + '.maxpat'), maxpat);
 
-  const amxdPath = path.join(DIST, DEVICE_FILE + '.amxd');
+  const amxdPath = path.join(DIST, AMXD_FILE);
   writeAmxd(amxdPath, patcher);
 
   // 新鲜度清单（ENG-02）：源与生成物哈希绑定，测试可识别过期产物；npm test 会先重建
@@ -486,7 +515,7 @@ function main() {
     .concat(['tools/build.mjs', 'package.json']);
   const outputs = [
     'build/core.bundle.js', 'build/ui.bundle.js',
-    'build/' + DEVICE_FILE + '.maxpat', 'dist/' + DEVICE_FILE + '.amxd',
+    'build/' + DEVICE_FILE + '.maxpat', 'dist/' + AMXD_FILE,
   ];
   const inputHashes = {};
   const outputHashes = {};

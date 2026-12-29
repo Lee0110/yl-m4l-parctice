@@ -41,6 +41,7 @@ function DemoScheduler(arbiter, options) {
   this.prevBeat = null;
   this.prevWallMs = null;
   this.wasPlaying = false;
+  this._roleReadyBeats = null;
   this.hasSample = false;
   this.gapMs = Number(options.gapMs) > 0 ? Number(options.gapMs) : SCHED_GAP_MS;
 
@@ -127,8 +128,20 @@ DemoScheduler.prototype._releaseAll = function (out, events, reason) {
   for (var i = 0; i < voices.length; i++) this._releaseVoice(voices[i], out, events, reason);
 };
 
-DemoScheduler.prototype._trigger = function (target, out, events, nowBeat, skipEnded) {
+// 同一心跳前可能连续修改多个角色，分别保留各轨最近一次就绪位置。
+DemoScheduler.prototype.markTracksReady = function (keys, beat) {
+  if (!this._roleReadyBeats) this._roleReadyBeats = new Map();
+  for (var i = 0; i < keys.length; i++) this._roleReadyBeats.set(keys[i], beat);
+};
+
+DemoScheduler.prototype._trigger = function (target, out, events, nowBeat, skipEnded, readyBeats) {
   if (this.active.has(target.id)) return false;
+  if (readyBeats && readyBeats.has(target.trackKey)) {
+    var ready = readyBeats.get(target.trackKey);
+    // 读拍失败时从当前拍加入；已循环折返时不沿用上一圈的下界。
+    if (ready === null) ready = nowBeat;
+    if (ready <= nowBeat + SCHED_EPS && target.onsetBeat < ready - SCHED_EPS) return false;
+  }
   if (skipEnded && target.endBeat <= nowBeat + SCHED_EPS) {
     this.stats.skippedShort++;
     return false;
@@ -137,6 +150,7 @@ DemoScheduler.prototype._trigger = function (target, out, events, nowBeat, skipE
   for (var i = 0; i < bytes.length; i++) out.push(bytes[i]);
   var voice = {
     targetId: target.id,
+    trackKey: target.trackKey,
     role: target.role,
     pitch: target.pitch,
     onsetBeat: target.onsetBeat,
@@ -198,6 +212,8 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
   if (!(bpm > 0)) bpm = 120;
   var wallMs = schedNum(transport && transport.wallMs, 0);
   var playing = schedBool(transport && transport.playing);
+  var readyBeats = this._roleReadyBeats;
+  this._roleReadyBeats = null;
   targets = targets || [];
   allowedRoles = allowedRoles || [];
 
@@ -323,7 +339,7 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
         this.stats.skippedShort++;
         continue;
       }
-      this._trigger(tg, out, events, beat, true);
+      this._trigger(tg, out, events, beat, true, readyBeats);
     }
   } else {
     // 正常前进：合并按拍排序的“到达结束拍释放”和“区间内起音触发”
@@ -362,7 +378,7 @@ DemoScheduler.prototype.update = function (transport, targets, allowedRoles) {
         // 可能已在 sync/前面事件中被移除；_releaseVoice 自带存在性检查
         this._releaseVoice(ev.voice, out, events, 'end');
       } else {
-        this._trigger(ev.target, out, events, beat, false);
+        this._trigger(ev.target, out, events, beat, false, readyBeats);
       }
     }
     // 若某个起音后的目标在同一次轮询内已经结束（极短音或大 tick 间隔），立即释放
@@ -406,12 +422,34 @@ DemoScheduler.prototype.transportLost = function (reason) {
   this.prevBeat = null;
   this.prevWallMs = null;
   this.wasPlaying = false;
+  this._roleReadyBeats = null;
   this.hasSample = true;
   return { bytes: out, events: events };
 };
 
 DemoScheduler.prototype.getActiveVoices = function () {
   return Array.from(this.active.values());
+};
+
+// 仅释放指定轨道上的活动自动音：角色重配未完成时保留未变声部的长音。
+DemoScheduler.prototype.releaseTracksNow = function (blockedTrackKeys, reason) {
+  var out = [];
+  var events = [];
+  if (!blockedTrackKeys || blockedTrackKeys.size === 0 || this.active.size === 0) {
+    return { bytes: out, events: events };
+  }
+  var voices = [];
+  this.active.forEach(function (v) {
+    if (blockedTrackKeys.has(String(v.trackKey))) voices.push(v);
+  });
+  voices.sort(function (a, b) {
+    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+    return a.targetId < b.targetId ? -1 : (a.targetId > b.targetId ? 1 : 0);
+  });
+  for (var i = 0; i < voices.length; i++) {
+    this._releaseVoice(voices[i], out, events, reason || 'role_change');
+  }
+  return { bytes: out, events: events };
 };
 
 // 仅在外部已完成统一清理（如 panic）时丢弃活动表，不额外发 Note Off

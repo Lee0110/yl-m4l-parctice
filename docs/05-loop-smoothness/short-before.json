@@ -1,0 +1,375 @@
+{
+  "node": "v24.22.3",
+  "core": "a94cc2f6309e436636383b7381ad03b7823f5d0a68f72e9ee63503983db6e037",
+  "ui": "dc1c22ae9b40b8a1d8c87ae8cf2258c908488e9213aa01e8e790f16a49dcd521",
+  "beats": 1,
+  "preview": 16,
+  "bpm": 120,
+  "laps": 12,
+  "perLap": [
+    {
+      "lap": 1,
+      "tick": [
+        0.038,
+        0.285,
+        0.981
+      ],
+      "frame": [
+        1.222,
+        1.743,
+        1.743
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5339,
+      "paints": 33,
+      "windows": 0,
+      "reads": 1,
+      "metaReads": 80,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 30721,
+      "totalStrings": 33,
+      "bufferBytes": 0,
+      "slots": 0,
+      "heapKiB": 7433
+    },
+    {
+      "lap": 2,
+      "tick": [
+        0.034,
+        0.295,
+        0.36
+      ],
+      "frame": [
+        1.008,
+        1.232,
+        1.232
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5338,
+      "paints": 33,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 60,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 61484,
+      "totalStrings": 66,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 3,
+      "tick": [
+        0.031,
+        0.214,
+        0.224
+      ],
+      "frame": [
+        0.982,
+        1.158,
+        1.158
+      ],
+      "fills": 63583,
+      "labels": 600,
+      "blocks": 5499,
+      "paints": 34,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 80,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 92931,
+      "totalStrings": 100,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 4,
+      "tick": [
+        0.03,
+        0.154,
+        0.255
+      ],
+      "frame": [
+        0.934,
+        1.24,
+        1.24
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5339,
+      "paints": 33,
+      "windows": 0,
+      "reads": 1,
+      "metaReads": 60,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 123775,
+      "totalStrings": 133,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 5,
+      "tick": [
+        0.024,
+        0.182,
+        0.193
+      ],
+      "frame": [
+        0.93,
+        1.142,
+        1.142
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5338,
+      "paints": 33,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 60,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 154652,
+      "totalStrings": 166,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 6,
+      "tick": [
+        0.028,
+        0.163,
+        0.243
+      ],
+      "frame": [
+        0.945,
+        1.271,
+        1.271
+      ],
+      "fills": 63583,
+      "labels": 600,
+      "blocks": 5499,
+      "paints": 34,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 80,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 186164,
+      "totalStrings": 200,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 7,
+      "tick": [
+        0.023,
+        0.109,
+        0.165
+      ],
+      "frame": [
+        0.916,
+        1.209,
+        1.209
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5339,
+      "paints": 33,
+      "windows": 0,
+      "reads": 1,
+      "metaReads": 60,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 217041,
+      "totalStrings": 233,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 8,
+      "tick": [
+        0.025,
+        0.152,
+        0.199
+      ],
+      "frame": [
+        0.948,
+        1.199,
+        1.199
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5338,
+      "paints": 33,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 60,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 247951,
+      "totalStrings": 266,
+      "bufferBytes": 0,
+      "slots": 0,
+      "heapKiB": 8139
+    },
+    {
+      "lap": 9,
+      "tick": [
+        0.026,
+        0.225,
+        0.242
+      ],
+      "frame": [
+        1.08,
+        1.308,
+        1.308
+      ],
+      "fills": 63583,
+      "labels": 600,
+      "blocks": 5499,
+      "paints": 34,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 80,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 279497,
+      "totalStrings": 300,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 10,
+      "tick": [
+        0.026,
+        0.153,
+        0.202
+      ],
+      "frame": [
+        1.087,
+        1.586,
+        1.586
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5339,
+      "paints": 33,
+      "windows": 0,
+      "reads": 1,
+      "metaReads": 60,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 310374,
+      "totalStrings": 333,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 11,
+      "tick": [
+        0.025,
+        0.193,
+        0.238
+      ],
+      "frame": [
+        1.077,
+        1.58,
+        1.58
+      ],
+      "fills": 61637,
+      "labels": 581,
+      "blocks": 5338,
+      "paints": 33,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 60,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 341387,
+      "totalStrings": 366,
+      "bufferBytes": 0,
+      "slots": 0
+    },
+    {
+      "lap": 12,
+      "tick": [
+        0.025,
+        0.191,
+        0.194
+      ],
+      "frame": [
+        1.078,
+        1.247,
+        1.247
+      ],
+      "fills": 63583,
+      "labels": 600,
+      "blocks": 5499,
+      "paints": 34,
+      "windows": 0,
+      "reads": 2,
+      "metaReads": 80,
+      "hitMax": 4,
+      "trailsMax": 4,
+      "windowMax": 179,
+      "liveOn": 4,
+      "liveOff": 4,
+      "demoOn": 8,
+      "totalText": 373037,
+      "totalStrings": 400,
+      "bufferBytes": 0,
+      "slots": 0
+    }
+  ],
+  "wraps": 11,
+  "gaps": 0
+}

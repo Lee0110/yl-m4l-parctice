@@ -195,12 +195,12 @@ var SS = (function () {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
   ];
 
-  function rotr(x, n) {
-    return (x >>> n) | (x << (32 - n));
-  }
+  // 复用 64 字消息表，避免每个 64 字节块都分配/回收一次数组。
+  var SHA256_W = new Array(64);
 
   function sha256Compress(H, block) {
-    var w = new Array(64);
+    var w = SHA256_W;
+    var K = SHA256_K;
     var i;
     for (i = 0; i < 16; i++) {
       w[i] = (block[i * 4] << 24) | (block[i * 4 + 1] << 16) | (block[i * 4 + 2] << 8) | block[i * 4 + 3];
@@ -208,17 +208,17 @@ var SS = (function () {
     for (i = 16; i < 64; i++) {
       var x = w[i - 15];
       var y = w[i - 2];
-      var s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
-      var s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
+      var s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      var s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
     }
     var a = H[0], b = H[1], c = H[2], d = H[3];
     var e = H[4], f = H[5], g = H[6], h = H[7];
     for (i = 0; i < 64; i++) {
-      var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      var S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       var ch = (e & f) ^ (~e & g);
-      var t1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
-      var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      var t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+      var S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       var maj = (a & b) ^ (a & c) ^ (b & c);
       var t2 = (S0 + maj) | 0;
       h = g;
@@ -250,56 +250,70 @@ var SS = (function () {
     var block = new Array(64);
     var blockLen = 0;
     var totalBytes = 0;
-
-    function feed(byte) {
-      block[blockLen++] = byte & 0xff;
-      totalBytes++;
-      if (blockLen === 64) {
-        sha256Compress(H, block);
-        blockLen = 0;
-      }
-    }
-
+    var compress = sha256Compress;
     var len = str.length;
     var i;
     for (i = 0; i < len; i++) {
       var code = str.charCodeAt(i);
       if (code < 0x80) {
-        feed(code);
-      } else if (code < 0x800) {
-        feed(0xc0 | (code >> 6));
-        feed(0x80 | (code & 0x3f));
+        // 指纹串几乎全为 ASCII：直接按 64 字节块填表，避免逐字节函数调用。
+        block[blockLen++] = code;
+        totalBytes++;
+        if (blockLen === 64) { compress(H, block); blockLen = 0; }
+        continue;
+      }
+      var nbytes = 0;
+      var b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+      if (code < 0x800) {
+        nbytes = 2;
+        b0 = 0xc0 | (code >> 6);
+        b1 = 0x80 | (code & 0x3f);
       } else if (code >= 0xd800 && code <= 0xdbff) {
-        if (i + 1 < len) {
-          var low = str.charCodeAt(i + 1);
-          if (low >= 0xdc00 && low <= 0xdfff) {
-            var cp = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-            feed(0xf0 | (cp >> 18));
-            feed(0x80 | ((cp >> 12) & 0x3f));
-            feed(0x80 | ((cp >> 6) & 0x3f));
-            feed(0x80 | (cp & 0x3f));
-            i++;
-            continue;
-          }
+        var low = i + 1 < len ? str.charCodeAt(i + 1) : 0;
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          var cp = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+          nbytes = 4;
+          b0 = 0xf0 | (cp >> 18);
+          b1 = 0x80 | ((cp >> 12) & 0x3f);
+          b2 = 0x80 | ((cp >> 6) & 0x3f);
+          b3 = 0x80 | (cp & 0x3f);
+          i++;
+        } else {
+          nbytes = 3;
+          b0 = 0xef; b1 = 0xbf; b2 = 0xbd;
         }
-        feed(0xef);
-        feed(0xbf);
-        feed(0xbd);
       } else if (code >= 0xdc00 && code <= 0xdfff) {
-        feed(0xef);
-        feed(0xbf);
-        feed(0xbd);
+        nbytes = 3;
+        b0 = 0xef; b1 = 0xbf; b2 = 0xbd;
       } else {
-        feed(0xe0 | (code >> 12));
-        feed(0x80 | ((code >> 6) & 0x3f));
-        feed(0x80 | (code & 0x3f));
+        nbytes = 3;
+        b0 = 0xe0 | (code >> 12);
+        b1 = 0x80 | ((code >> 6) & 0x3f);
+        b2 = 0x80 | (code & 0x3f);
+      }
+      block[blockLen++] = b0; totalBytes++;
+      if (blockLen === 64) { compress(H, block); blockLen = 0; }
+      block[blockLen++] = b1; totalBytes++;
+      if (blockLen === 64) { compress(H, block); blockLen = 0; }
+      if (nbytes >= 3) {
+        block[blockLen++] = b2; totalBytes++;
+        if (blockLen === 64) { compress(H, block); blockLen = 0; }
+      }
+      if (nbytes === 4) {
+        block[blockLen++] = b3; totalBytes++;
+        if (blockLen === 64) { compress(H, block); blockLen = 0; }
       }
     }
 
     var bitHi = Math.floor(totalBytes / 0x20000000);
     var bitLo = (totalBytes * 8) >>> 0;
-    feed(0x80);
-    while (blockLen !== 56) feed(0);
+    block[blockLen++] = 0x80;
+    totalBytes++;
+    if (blockLen === 64) { compress(H, block); blockLen = 0; }
+    while (blockLen !== 56) {
+      block[blockLen++] = 0;
+      if (blockLen === 64) { compress(H, block); blockLen = 0; }
+    }
     block[56] = (bitHi >>> 24) & 0xff;
     block[57] = (bitHi >>> 16) & 0xff;
     block[58] = (bitHi >>> 8) & 0xff;
@@ -323,56 +337,6 @@ var SS = (function () {
   // 轨道结构指纹
   // ---------------------------------------------------------------------------
 
-  function canonNum(v, fallback) {
-    var raw = Array.isArray(v) ? v[0] : v;
-    if (raw === undefined || raw === null || raw === '') raw = fallback;
-    if (raw === undefined || raw === null) return '~';
-    var n = Number(raw);
-    if (!isFinite(n)) return '~';
-    n = Math.round(n * 1000000) / 1000000;
-    if (n === 0) n = 0; // -0 → 0
-    return String(n);
-  }
-
-  function canonFlag(v) {
-    return truthy(v) ? '1' : '0';
-  }
-
-  function canonNote(n) {
-    if (!n || typeof n !== 'object') return '~';
-    return [
-      canonNum(n.pitch),
-      canonNum(n.start_time !== undefined ? n.start_time : n.startTime),
-      canonNum(n.duration),
-      canonNum(n.velocity, 100),
-      canonFlag(n.mute !== undefined ? n.mute : n.muted),
-      canonNum(n.probability, 1),
-      canonNum(n.velocity_deviation, 0),
-      canonNum(n.release_velocity, 64),
-    ].join(',');
-  }
-
-  function canonClip(c) {
-    var meta = [
-      canonFlag(c.muted),
-      canonNum(c.start_time, 0),
-      canonNum(c.end_time, 0),
-      canonNum(c.start_marker, 0),
-      canonNum(c.end_marker, 0),
-      canonFlag(c.looping),
-      canonNum(c.loop_start, 0),
-      canonNum(c.loop_end, 0),
-    ].join(',');
-    var notes = Array.isArray(c.notes) ? c.notes : [];
-    var list = [];
-    for (var i = 0; i < notes.length; i++) {
-      if (!notes[i]) continue;
-      list.push(canonNote(notes[i]));
-    }
-    list.sort();
-    return meta + '|' + list.join(';');
-  }
-
   /*
    * 生成轨道结构指纹：'fp1-' + SHA-256 前 128 位十六进制；空轨 / 非 MIDI 轨 / 无音符返回 ''。
    * 只读取 clips（MIDI 片段）的元数据与 notes 规范内容；轨名、轨序、track.key、
@@ -382,18 +346,56 @@ var SS = (function () {
   function fingerprintTrack(track) {
     if (!track || typeof track !== 'object') return '';
     var clips = track.clips;
-    if (!Array.isArray(clips) || !clips.length) return '';
+    var isArr = Array.isArray;
+    var isf = isFinite;
+    var num = Number;
+    var rnd = Math.round;
+    var str = String;
+    if (!isArr(clips) || !clips.length) return '';
+    // 指纹在每次结构/内容变化时同步重算；Max 包脚本的全局函数查找很慢，
+    // 所以把规范化和哈希放在局部闭包，保持旧规范串与 SHA-256 输出逐字节一致。
+    function cnum(v, fb) {
+      var raw = isArr(v) ? v[0] : v;
+      if (raw === undefined || raw === null || raw === '') raw = fb;
+      if (raw === undefined || raw === null) return '~';
+      var n = num(raw);
+      if (!isf(n)) return '~';
+      n = rnd(n * 1000000) / 1000000;
+      if (n === 0) n = 0;
+      return str(n);
+    }
+    function cflag(v) {
+      if (isArr(v)) v = v[0];
+      return (v === true || v === 1 || v === '1' || v === 'true') ? '1' : '0';
+    }
+    function cnote(n) {
+      if (!n || typeof n !== 'object') return '~';
+      var startRaw = n.start_time !== undefined ? n.start_time : n.startTime;
+      return cnum(n.pitch, undefined) + ',' + cnum(startRaw, undefined) + ',' +
+        cnum(n.duration, undefined) + ',' + cnum(n.velocity, 100) + ',' +
+        cflag(n.mute !== undefined ? n.mute : n.muted) + ',' +
+        cnum(n.probability, 1) + ',' + cnum(n.velocity_deviation, 0) + ',' +
+        cnum(n.release_velocity, 64);
+    }
     var canon = [];
     var noteCount = 0;
     for (var i = 0; i < clips.length; i++) {
       var c = clips[i];
       if (!c || typeof c !== 'object') continue;
-      if (!truthy(c.is_midi_clip)) continue;
-      var notes = Array.isArray(c.notes) ? c.notes : [];
+      if (cflag(c.is_midi_clip) !== '1') continue;
+      var notes = isArr(c.notes) ? c.notes : [];
+      var list = [];
       for (var j = 0; j < notes.length; j++) {
-        if (notes[j]) noteCount++;
+        if (notes[j]) {
+          noteCount++;
+          list.push(cnote(notes[j]));
+        }
       }
-      canon.push(canonClip(c));
+      list.sort();
+      var meta = cflag(c.muted) + ',' + cnum(c.start_time, 0) + ',' + cnum(c.end_time, 0) + ',' +
+        cnum(c.start_marker, 0) + ',' + cnum(c.end_marker, 0) + ',' + cflag(c.looping) + ',' +
+        cnum(c.loop_start, 0) + ',' + cnum(c.loop_end, 0);
+      canon.push(meta + '|' + list.join(';'));
     }
     if (!canon.length || noteCount === 0) return '';
     canon.sort();
@@ -520,6 +522,10 @@ var SS = (function () {
     var lastTracks = [];
     var infoByKey = {};
     var trackKeys = [];
+    // 已计算过的轨道结构指纹：ScoreSync 快照带非枚举 _fpKey（只由指纹输入决定）。
+    // 大量编辑时只重算被改轨，未改轨直接命中；上限防止长期会话积累旧内容。
+    var fpCache = {};
+    var fpCacheCount = 0;
     var applied = {};
     var pending = [];
 
@@ -706,12 +712,27 @@ var SS = (function () {
         if (!t || typeof t !== 'object') continue;
         var key = (t.key !== undefined && t.key !== null) ? String(t.key) : ('idx-' + i);
         if (hasOwn(infoByKey, '$' + key)) continue;
+        var fp = '';
+        var fpk = (t._fpKey !== undefined && t._fpKey !== null) ? '$' + String(t._fpKey) : '';
+        if (fpk && hasOwn(fpCache, fpk)) {
+          fp = fpCache[fpk];
+        } else {
+          fp = fingerprintTrack(t);
+          if (fpk) {
+            if (fpCacheCount >= 128) {
+              fpCache = {};
+              fpCacheCount = 0;
+            }
+            fpCache[fpk] = fp;
+            fpCacheCount++;
+          }
+        }
         var info = {
           key: key,
           index: t.index !== undefined ? t.index : i,
           name: (t.name !== undefined && t.name !== null) ? String(t.name) : '',
           isPlayingTrack: truthy(t.isPlayingTrack),
-          fingerprint: fingerprintTrack(t),
+          fingerprint: fp,
         };
         infoByKey['$' + key] = info;
         trackKeys.push(key);

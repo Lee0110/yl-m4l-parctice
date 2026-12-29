@@ -1,0 +1,13 @@
+{
+  "name": "yl-m4l-practice",
+  "version": "0.2.0",
+  "private": true,
+  "description": "YL 练琴：Ableton Live 12 / Max for Live MIDI 效果器（演奏反馈、示范、分手跟练）",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "test": "node tools/verify.mjs",
+    "test:unit": "node --test test/*.test.js",
+    "verify": "node tools/verify.mjs",
+    "bench": "node tools/bench.mjs"
+  }
+}

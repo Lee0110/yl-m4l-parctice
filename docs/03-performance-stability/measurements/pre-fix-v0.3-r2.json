@@ -1,0 +1,955 @@
+{
+  "label": "v03-r2-pre-fix",
+  "generatedAt": "2026-12-28T13:04:12.414Z",
+  "environment": {
+    "node": "v24.22.3",
+    "platform": "darwin",
+    "arch": "arm64",
+    "osRelease": "27.2.0",
+    "cpu": "Apple M1 Pro",
+    "coreBundle": "docs/03-performance-stability/baseline/core-v0.3-r2.bundle.js",
+    "coreSha256": "e1f1e0b4d898cba168ae15e0dea65db0c69440807f09377124d363e7deccb5b0",
+    "uiBundle": "docs/03-performance-stability/baseline/ui-v0.3-r2.bundle.js",
+    "uiSha256": "8ea52435816af05c93f64151ca3fd2218c114b9392b0cb73c27b81f63135e4b5"
+  },
+  "parameters": {
+    "rounds": 25,
+    "warmup": 5,
+    "heartbeatMs": 6000,
+    "uiFrames": 60,
+    "scoreBudgetMs": 6
+  },
+  "note": "离线 Node 假 Live/Max/mgraphics 测量；不是 Live CPU、GPU、真实帧率或音频延迟。",
+  "editPath": {
+    "notesPerClip": 25000,
+    "setupTargets": 50000,
+    "setupScoreVersion": 2,
+    "trials": [
+      {
+        "target": "201/0",
+        "bangMs": [
+          0.117,
+          0.139,
+          0.116,
+          0.134,
+          0.216,
+          0.326,
+          0.132,
+          0.254,
+          0.2,
+          0.198,
+          0.198,
+          0.199,
+          0.359,
+          0.219,
+          0.159,
+          0.239,
+          0.122,
+          0.572,
+          0.199,
+          0.184,
+          69.861,
+          39.609,
+          50.909
+        ],
+        "maxBangMs": 69.861,
+        "slowBangCount": 3,
+        "detected": true,
+        "detectMs": 214.143,
+        "publishMs": 69.438,
+        "roleRefreshRunsDelta": 1,
+        "roleRefreshMs": 41.001,
+        "gapDelta": 0,
+        "scoreVersionDelta": 1
+      },
+      {
+        "target": "202/0",
+        "bangMs": [
+          0.209,
+          0.131,
+          0.134,
+          0.119,
+          0.122,
+          0.126,
+          71.127,
+          35.735,
+          40.478
+        ],
+        "maxBangMs": 71.127,
+        "slowBangCount": 3,
+        "detected": true,
+        "detectMs": 141.751,
+        "publishMs": 70.935,
+        "roleRefreshRunsDelta": 1,
+        "roleRefreshMs": 36.582,
+        "gapDelta": 0,
+        "scoreVersionDelta": 1
+      },
+      {
+        "target": "201/0",
+        "bangMs": [
+          0.143,
+          0.154,
+          0.145,
+          0.178,
+          0.184,
+          0.248,
+          0.101,
+          0.17,
+          0.279,
+          86.666,
+          32.616,
+          43.343
+        ],
+        "maxBangMs": 86.666,
+        "slowBangCount": 3,
+        "detected": true,
+        "detectMs": 169.304,
+        "publishMs": 86.482,
+        "roleRefreshRunsDelta": 1,
+        "roleRefreshMs": 36.265,
+        "gapDelta": 0,
+        "scoreVersionDelta": 1
+      }
+    ],
+    "mode": "deferred-fingerprint",
+    "allTrialsDetected": true,
+    "totalGapDelta": 0,
+    "maxBangMs": 86.666
+  },
+  "upcomingEdit": {
+    "clock": "fake (Date.now advances by simulated read delay / 5ms heartbeat; byte output is real core outlet stream)",
+    "scene": "120 BPM，示范开，原 MIDI 60 在 0.8 拍起音；0.78 拍编辑，0.79 拍开始同步",
+    "cases": [
+      {
+        "edit": "pitch",
+        "readDelayMs": 24,
+        "deferred": false,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 3,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 67,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 67,
+            "beat": 1.05
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 67,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 1.05,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 67
+              }
+            ]
+          }
+        ],
+        "correct": true
+      },
+      {
+        "edit": "mute",
+        "readDelayMs": 24,
+        "deferred": false,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 3,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [],
+        "midiNoteOffs": [],
+        "midiEvents": [],
+        "correct": true
+      },
+      {
+        "edit": "delete",
+        "readDelayMs": 24,
+        "deferred": false,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 3,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [],
+        "midiNoteOffs": [],
+        "midiEvents": [],
+        "correct": true
+      },
+      {
+        "edit": "onset",
+        "readDelayMs": 24,
+        "deferred": false,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 3,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.9
+          }
+        ],
+        "midiNoteOffs": [],
+        "midiEvents": [
+          {
+            "beat": 0.9,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          }
+        ],
+        "correct": true
+      },
+      {
+        "edit": "pitch",
+        "readDelayMs": 25,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "mute",
+        "readDelayMs": 25,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "delete",
+        "readDelayMs": 25,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "onset",
+        "readDelayMs": 25,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          },
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.9
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          },
+          {
+            "beat": 0.9,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "pitch",
+        "readDelayMs": 26,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "mute",
+        "readDelayMs": 26,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "delete",
+        "readDelayMs": 26,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "onset",
+        "readDelayMs": 26,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          },
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.9
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          },
+          {
+            "beat": 0.9,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "pitch",
+        "readDelayMs": 30,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "mute",
+        "readDelayMs": 30,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "delete",
+        "readDelayMs": 30,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          }
+        ],
+        "correct": false
+      },
+      {
+        "edit": "onset",
+        "readDelayMs": 30,
+        "deferred": true,
+        "detected": true,
+        "engineVersionBefore": 2,
+        "engineVersionAfterSync": 2,
+        "engineVersionAfter": 3,
+        "midiNoteOns": [
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.8
+          },
+          {
+            "pitch": 60,
+            "velocity": 90,
+            "beat": 0.9
+          }
+        ],
+        "midiNoteOffs": [
+          {
+            "pitch": 60,
+            "beat": 0.81
+          }
+        ],
+        "midiEvents": [
+          {
+            "beat": 0.8,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          },
+          {
+            "beat": 0.81,
+            "events": [
+              {
+                "type": "off",
+                "pitch": 60
+              }
+            ]
+          },
+          {
+            "beat": 0.9,
+            "events": [
+              {
+                "type": "on",
+                "pitch": 60,
+                "velocity": 90
+              }
+            ]
+          }
+        ],
+        "correct": false
+      }
+    ],
+    "crossingOnsetMute": {
+      "scenario": "0.82 拍起音、50ms 静音、380ms 开始同步、读取 26ms、410ms/415ms 心跳",
+      "after380": {
+        "wallMs": 406,
+        "scoreSyncVersionAdvanced": true,
+        "deferred": true
+      },
+      "midiAt410ms": [
+        {
+          "type": "on",
+          "pitch": 60,
+          "velocity": 90
+        }
+      ],
+      "midiAt415ms": [
+        {
+          "type": "off",
+          "pitch": 60
+        }
+      ],
+      "midiEvents": [
+        {
+          "wallMs": 410,
+          "type": "on",
+          "pitch": 60,
+          "velocity": 90
+        },
+        {
+          "wallMs": 415,
+          "type": "off",
+          "pitch": 60
+        }
+      ],
+      "correct": false
+    },
+    "allCasesCorrect": false
+  },
+  "pollingWorst": {
+    "clock": "fake (readDelay=7/26ms, 5ms play / 20ms idle metro simulated; byte/engine clock is not Live)",
+    "targetMs": 2000,
+    "stopped8": {
+      "scene": "两条轨道共 8 片段，每个读取 7ms，停播关窗，目标（批尾片段 523）刚读完 1ms 后编辑",
+      "ready": true,
+      "elapsedMs": 2156,
+      "within2000": false,
+      "saw5msDrainHeartbeat": false,
+      "restored20msIdleHeartbeat": false,
+      "allEightClipsReread": true,
+      "timerMsAfter": 20,
+      "noteReadsAfterEdit": {
+        "510": 3,
+        "511": 3,
+        "512": 3,
+        "513": 3,
+        "520": 3,
+        "521": 3,
+        "522": 3,
+        "523": 3
+      }
+    },
+    "stopped8Read26": {
+      "scene": "两条轨道共 8 片段，每个读取 26ms，停播关窗，目标（批尾片段 523）刚读完 1ms 后编辑",
+      "ready": true,
+      "elapsedMs": 2308,
+      "within2000": false,
+      "saw5msDrainHeartbeat": false,
+      "restored20msIdleHeartbeat": false,
+      "allEightClipsReread": true,
+      "timerMsAfter": 20,
+      "noteReadsAfterEdit": {
+        "510": 3,
+        "511": 3,
+        "512": 3,
+        "513": 3,
+        "520": 3,
+        "521": 3,
+        "522": 3,
+        "523": 3
+      }
+    },
+    "playing3": {
+      "scene": "播放中两条轨道共 3 片段（2 活跃 + 1 远端），每个 7ms，远端刚读完 1ms 后编辑",
+      "ready": true,
+      "elapsedMs": 2002,
+      "within2000": false,
+      "activeClipReadsStillAdvance": true,
+      "activeReadsAfterEdit": {
+        "501": 11,
+        "502": 11
+      }
+    },
+    "bothWithin2000": false,
+    "allReadDelayCasesWithin2000": false,
+    "singleClipDynamic": [
+      {
+        "scene": "播放中固定5ms心跳，读取7ms",
+        "readAfterMs": 7,
+        "jitter": false,
+        "driver": "5ms",
+        "elapsedMs": 1982,
+        "within2000": true,
+        "applied": true,
+        "readFound": true
+      },
+      {
+        "scene": "播放中每8次心跳一次6ms抖动，读取7ms",
+        "readAfterMs": 7,
+        "jitter": true,
+        "driver": "5ms + every 8th 6ms",
+        "elapsedMs": 2016,
+        "within2000": false,
+        "applied": true,
+        "readFound": true
+      },
+      {
+        "scene": "播放中固定5ms心跳，读取26ms",
+        "readAfterMs": 26,
+        "jitter": false,
+        "driver": "5ms",
+        "elapsedMs": 2006,
+        "within2000": false,
+        "applied": true,
+        "readFound": true
+      },
+      {
+        "scene": "播放中固定5ms心跳，读取60ms",
+        "readAfterMs": 60,
+        "jitter": false,
+        "driver": "5ms",
+        "elapsedMs": 2040,
+        "within2000": false,
+        "applied": true,
+        "readFound": true
+      },
+      {
+        "scene": "停播关窗，ctx.timerMs 驱动，读取60ms",
+        "readAfterMs": 60,
+        "jitter": false,
+        "driver": "ctx.timerMs",
+        "elapsedMs": 2040,
+        "within2000": false,
+        "applied": true,
+        "readFound": true
+      },
+      {
+        "scene": "停播关窗，固定5ms驱动，读取60ms",
+        "readAfterMs": 60,
+        "jitter": false,
+        "driver": "fixed 5ms",
+        "elapsedMs": 2010,
+        "within2000": false,
+        "applied": true,
+        "readFound": true
+      }
+    ],
+    "singleClipDynamicAllWithin2000": false
+  }
+}

@@ -3,28 +3,28 @@
   "inputs": {
     "src/core/engine.js": "ca0ecf53fc5a9abfe69e54cbd8078ac3633875b4f725b5ee6d1935fff9b21d4b",
     "src/core/judge.js": "b89a1765247eba63fc3298983c329cdd20f63e95f4637505875f30ed5cc140fc",
-    "src/core/lom-gateway.js": "acafce75e1d6f288f7edc967f26455bbcac73b4d602515c9b5fa881fb526b7f6",
+    "src/core/lom-gateway.js": "d4ca7366a40d5e24125a0cf35a841ba36509bac4fc989d937c06db368392d581",
     "src/core/lom-snapshot.js": "5dffc5c4cff1481a4cf34c46a19cab6707f92f219083dbb0419998610d951cd5",
-    "src/core/max-core.js": "9bb11dced682af7924897654185fdd518f1b8c6cf6146f05aa134d6738d7e39f",
+    "src/core/max-core.js": "3078c7dd67034c1f6f265022814968762b31b614b671e058fe45b1d89396e85b",
     "src/core/policy.js": "77754a34e4ba10df2905c5f1797b7df3b577ccea4e552df50787ea0dadbbdfef",
-    "src/core/practice-engine.js": "319c961de2fc250b9a8c3293efaaa0502389cf4b56fe9d4ad0ae11000a2c5284",
+    "src/core/practice-engine.js": "25ac9987857ad5f6301b5f9940e83b18fdc073ef5d59e6bb63cd45bb3274c009",
     "src/core/runtime-guard.js": "d76c776752c1afa5ff879e9fde12bdcfc2c923bcd84e026bff93e79f09b00bf5",
-    "src/core/scheduler.js": "93cc303a7b66fba7c9d3b9a63c15a75cfc60b618cd96bb528927babecc358b50",
-    "src/core/score-sync.js": "acb84cca52da6609391551129aa02638067813cd423263164da4d71915ca1cfb",
-    "src/core/score.js": "f43c2980b1abb6f7531dfd570483a1229c686f0fe4615a16e84bd0330f7184f2",
-    "src/core/settings-state.js": "b9a048f1eda0bedc7f1d196c83246028ea30c3d6ea7eca2952f28789ef59bdd7",
-    "src/core/target-index.js": "c88f782fc7adccfd02d517eda53496aa080857c356e18d2d7173dd353668050e",
-    "src/core/view-model.js": "8a4ee40a93fb07b7bae4417a361eebcf2c3e21ae34688ad355836eb8365125ab",
-    "src/ui/practice-ui.js": "3a83a731f35c48c45f16142519593efbb53fa7895223fc932709872592673d16",
-    "tools/build.mjs": "0a5805cb025553d4f24cc53920949a77b1fea4454ceaed6a37e756fc5879ef9c",
-    "package.json": "4462763b50bf7febf8eea2851c1225a5ef4a084e51d6da4ecab1896521632154"
+    "src/core/scheduler.js": "5ded6eab97b25318af71cf2aaeaf75a866918d980b1330abede398ed05b43a32",
+    "src/core/score-sync.js": "b05b1bceb2237b6b3fdd0d3252d5d3d67788527f8216b0830142ae3a848a99d7",
+    "src/core/score.js": "4a8079048420a555cd1b66fa76899d009948ad90cc89db597f45c71e2fbb2800",
+    "src/core/settings-state.js": "088758a0742cea6648b5f0b4643692f1e74f82a82faefafa5699e9b68c004e5b",
+    "src/core/target-index.js": "1821b9ce8f0b29fb005ab06fca3b196566176630a1eb6b31ab12c81efc219126",
+    "src/core/view-model.js": "78f198e08287bbdbf6ead2463cb7f89bddd8d0cc3e3fa556e8f60e27c8e769ec",
+    "src/ui/practice-ui.js": "1b376e5cf29cc3d6b7d6af86f911d4d8be6f94dd8920dbc05142759adf3b268d",
+    "tools/build.mjs": "e50cf185b3fc8d1ade63a85b9b1aefc547a809714ff3edf8e36d1f2f478d630d",
+    "package.json": "fd353c624e34bddfe6cd09e3758a51effce5907cab1967cfd4bb72e0b18df56a"
   },
   "outputs": {
-    "build/core.bundle.js": "615ff3a9a1e5ac4b65f8bef7dc43fc470219c7c348754c9ecd4c379fdc65a1ff",
-    "build/ui.bundle.js": "a76d4e32e687c9e0b0b5934e0f791a33faa9ef9fa5610854613dfdd4e9277758",
-    "build/YL-Practice.maxpat": "5434fd8fe89837257a02d91ecadd30ccbd7db0a146013ff51c3dcb0e3a803659",
-    "dist/YL-Practice.amxd": "5a06e33bde2b8914eac6fc773183c87851770a6114682422f12c63a58e8ec486"
+    "build/core.bundle.js": "ebe5abcf3b30930dbbdd2e58f839cdb3804f79bec4c64fbc0799bbca9e19fc13",
+    "build/ui.bundle.js": "3e1fc726cdf9c2130bc4f222289b4c620b72975be9e7ef9c09d683383230eeaa",
+    "build/YL-Practice.maxpat": "92c0bb50c949039599e98bee0ed1fea767d919a64e6c17524ef0f1269357abf9",
+    "dist/YL-Practice-Loop.amxd": "3bb962dcb8d3d017b000c48e6a3679952271cf0fc2fb71083e4348c4a0ea2116"
   },
-  "amxdSize": 379743,
-  "maxpatChars": 351071
+  "amxdSize": 460598,
+  "maxpatChars": 420024
 }

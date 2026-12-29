@@ -15,7 +15,8 @@
  *    已提交 meta/notes，不重读、不发布；观察值稳定满 300ms 后才提交新 meta 并标
  *    needsRead 立即重读该片段。观察值回到已提交值则撤销 pending。新建片段、新激活/
  *    重新参与轨的片段立即读；只改片段索引/路径只更新定位，不要求重读 notes。
- *  - notes 无可靠通知，按片段轮询核对：
+ *  - notes 默认按片段轮询核对。循环播放且已绑定有效 notes 通知时，
+ *    变化优先唤醒读取，静态内容仍每 1200ms 复核。其余场景沿用原节奏：
  *      · 播放中且可见/活跃（视窗与片段 [start_time,end_time) 相交，或显式 activeClipKeys）：
  *        约 300ms（activePollMs）。
  *      · 其他参与片段：约 1900ms（normalPollMs，留 5ms tick 余量保证 ≤2s）。
@@ -107,6 +108,19 @@
  *  - 元数据变化延迟 = metaDebounceMs（默认 300ms）+ 调用间隔；notes 变化延迟 =
  *    activePollMs/normalPollMs + 调用间隔。宿主调用间隔过大时实际延迟随之变大。
  *  - 不新建谱面索引/数组排序；下游由 snapshot 构建索引。未在真实 Max/Live 运行。
+ *
+ * v0.3 性能：
+ *  - 每次 getNotes 后先与上次成功读取的规范化音符逐项比较（单趟、不分配、不排序）。
+ *    数值按 normalize 的同一口径转换后比较，note_id 按严格类型比较；“新数组、相同内容”
+ *    与复用旧数组都走快速路径：跳过规范化、三份签名与排序/序列化，只更新读取时间，
+ *    notesChanged 不变、不发布。
+ *  - 任一字段、note_id 或顺序不同即进入慢路径：重新规范化并用单趟顺序/交换律散列
+ *    同时算三份签名（无排序、无大字符串），三类签名的语义与发布规则不变。
+ *  - env.budgetMs（或构造选项 budgetMs，默认 0=不限）为单次 sync 的读取时间预算：
+ *    超预算后不再开始新的 notes 读取（至少读取 1 个到期片段），强制片段留到下一轮，
+ *    保证心跳/调度不被大批次长时间占用。预算只限制本轮读取数量，不改变轮询上限。
+ *  - 非强制到期片段按超期比例（已超过轮询周期多少）降序调度，同超期才偏向活跃片段；
+ *    未读完的普通到期片段由核心在下一心跳继续，避免活跃片段永久压住远端/普通片段。
  */
 
 var SCORE_SYNC_DEFAULTS = {
@@ -118,6 +132,7 @@ var SCORE_SYNC_DEFAULTS = {
   previewBeats: 8,
   pastBeats: 2,
   assumeAllMidiWhenNoneReported: true,
+  budgetMs: 0,
 };
 
 var SCORE_SYNC_MIN_BUDGET = 2;
@@ -188,114 +203,258 @@ function scoreSyncParseRoleEntry(entry) {
  * 生成的快照可直接交给 buildArrangementTargets（由宿主/测试调用）。
  */
 function scoreSyncNormalizeNotes(notes) {
-  if (!Array.isArray(notes)) throw new Error('gateway.getNotes returned non-array');
+  // 全局函数/构造器在 Max 包脚本与 Node VM 中查找成本高，缓存为局部引用；
+  // 单次遍历直接写索引，避免每字段调用跨作用域转换函数（25k 音符约 200k 次）。
+  var isArr = Array.isArray;
+  var isf = isFinite;
+  var num = Number;
+  if (!isArr(notes)) throw new Error('gateway.getNotes returned non-array');
+  function toNum(v, fallback) {
+    if (isArr(v)) v = v[0];
+    var x = num(v);
+    return isf(x) ? x : fallback;
+  }
+  function toMute(v) {
+    if (isArr(v)) v = v[0];
+    if (v === true || v === 'true') return 1;
+    if (v === false || v === 'false') return 0;
+    var x = num(v);
+    return isf(x) ? (x ? 1 : 0) : 0;
+  }
   var out = [];
+  var k = 0;
+  var nan = 0 / 0;
   for (var i = 0; i < notes.length; i++) {
     var n = notes[i];
     if (!n) continue;
-    out.push({
+    var muteRaw = n.mute !== undefined ? n.mute : n.muted;
+    out[k++] = {
       note_id: (n.note_id !== undefined && n.note_id !== null) ? n.note_id : ((n.id !== undefined) ? n.id : i),
-      pitch: scoreSyncToFiniteNumber(n.pitch, NaN),
-      start_time: scoreSyncToFiniteNumber(n.start_time !== undefined ? n.start_time : n.startTime, NaN),
-      duration: scoreSyncToFiniteNumber(n.duration, NaN),
-      velocity: scoreSyncToFiniteNumber(n.velocity, 100),
-      mute: scoreSyncToBoolNumber(n.mute !== undefined ? n.mute : n.muted),
-      probability: n.probability !== undefined ? scoreSyncToFiniteNumber(n.probability, 1) : 1,
-      velocity_deviation: n.velocity_deviation !== undefined ? scoreSyncToFiniteNumber(n.velocity_deviation, 0) : 0,
-      release_velocity: n.release_velocity !== undefined ? scoreSyncToFiniteNumber(n.release_velocity, 64) : 64,
-    });
+      pitch: toNum(n.pitch, nan),
+      start_time: toNum(n.start_time !== undefined ? n.start_time : n.startTime, nan),
+      duration: toNum(n.duration, nan),
+      velocity: toNum(n.velocity, 100),
+      mute: toMute(muteRaw),
+      probability: n.probability !== undefined ? toNum(n.probability, 1) : 1,
+      velocity_deviation: n.velocity_deviation !== undefined ? toNum(n.velocity_deviation, 0) : 0,
+      release_velocity: n.release_velocity !== undefined ? toNum(n.release_velocity, 64) : 64,
+    };
   }
   return out;
 }
 
-function scoreSyncNumText(v, fallback) {
-  var n = scoreSyncToFiniteNumber(v, fallback);
-  if (n === 0) n = 0; // -0 → 0
-  return String(n);
-}
-
-// 仅谱面语义字段：pitch/start_time/duration/velocity/mute（不含 note_id 等）
-function scoreSyncCanonScoreNote(n) {
-  return [
-    scoreSyncNumText(n.pitch, NaN),
-    scoreSyncNumText(n.start_time !== undefined ? n.start_time : n.startTime, NaN),
-    scoreSyncNumText(n.duration, NaN),
-    scoreSyncNumText(n.velocity, 100),
-    String(scoreSyncToBoolNumber(n.mute !== undefined ? n.mute : n.muted)),
-  ].join(',');
-}
-
-// 身份指纹字段：与 SS.fingerprintTrack 的 canonNote 对齐，不含 note_id
-function scoreSyncCanonIdentityNote(n) {
-  return [
-    scoreSyncNumText(n.pitch, NaN),
-    scoreSyncNumText(n.start_time !== undefined ? n.start_time : n.startTime, NaN),
-    scoreSyncNumText(n.duration, NaN),
-    scoreSyncNumText(n.velocity, 100),
-    String(scoreSyncToBoolNumber(n.mute !== undefined ? n.mute : n.muted)),
-    scoreSyncNumText(n.probability !== undefined ? n.probability : 1, 1),
-    scoreSyncNumText(n.velocity_deviation !== undefined ? n.velocity_deviation : 0, 0),
-    scoreSyncNumText(n.release_velocity !== undefined ? n.release_velocity : 64, 64),
-  ].join(',');
-}
-
-// 稳定 64 位组合哈希（两个 32 位散列），仅用于等值比较；不要求加密强度
-function scoreSyncHashString(str) {
-  var h1 = 0x811c9dc5 | 0;
-  var h2 = 5381 | 0;
-  for (var i = 0; i < str.length; i++) {
-    var c = str.charCodeAt(i);
-    h1 ^= c;
-    h1 = (h1 + (h1 << 1) + (h1 << 4) + (h1 << 7) + (h1 << 8) + (h1 << 24)) | 0;
-    h2 = ((h2 << 5) + h2 + c) | 0;
-  }
-  function hex(x) {
-    var s = (x >>> 0).toString(16);
-    while (s.length < 8) s = '0' + s;
-    return s;
-  }
-  return hex(h1) + hex(h2);
-}
-
-function scoreSyncCanonLines(notes, canonFn) {
-  var lines = [];
-  if (notes && notes.length) {
-    for (var i = 0; i < notes.length; i++) {
-      if (notes[i]) lines.push(canonFn(notes[i]));
-    }
-  }
-  lines.sort();
-  return lines;
+/*
+ * 三份 notes 签名改为单趟增量散列（Max 9 / V8 支持 Float64Array）：
+ *  - score / identity 用逐音符 64 位散列做交换律累加，保持“与音符顺序无关”；
+ *  - state 按数组顺序折叠（含 note_id），保持“顺序/内部字段变化必触发快照刷新”。
+ * 旧实现每条音符构造规范字符串、排序整份数组再拼接哈希，25k 音符编辑时约 196ms，
+ * 且为三份签名各遍历/分配一次。这里一次遍历、零排序、零大字符串，语义等价：
+ * 数值按 normalize 后的 Number 比较（-0 归一，NaN 作为一个稳定值），
+ * 字段范围与 score / identity / state 的划分保持 v0.2 不变。
+ */
+function scoreSyncHex32(x) {
+  var s = (x >>> 0).toString(16);
+  while (s.length < 8) s = '0' + s;
+  return s;
 }
 
 /*
- * score 语义 notes 签名（旧导出名保留为 score 语义）：
- * 只含 pitch/start_time/duration/velocity/mute；不含 note_id、probability、
- * velocity_deviation、release_velocity；与音符数组顺序无关。
+ * 返回 { score, identity, state }。三份签名与旧版语义逐类对齐：
+ *  score   : pitch/start_time/duration/velocity/mute，忽略顺序与 note_id/概率字段；
+ *  identity: 再纳入 probability/velocity_deviation/release_velocity，仍忽略顺序与 note_id；
+ *  state   : 全部规范化字段 + note_id + 顺序。
+ * 内容等价判定不依赖具体摘要文本格式；导出单函数与 _readClipNotes 共用此实现。
  */
-function scoreSyncNotesSig(notes) {
-  var lines = scoreSyncCanonLines(notes, scoreSyncCanonScoreNote);
-  return 's' + lines.length + ':' + scoreSyncHashString(lines.join(';'));
-}
-
-/*
- * 身份 notes 签名：pitch/start_time/duration/velocity/mute/probability/
- * velocity_deviation/release_velocity；不含 note_id；与顺序无关。
- */
-function scoreSyncIdentityNotesSig(notes) {
-  var lines = scoreSyncCanonLines(notes, scoreSyncCanonIdentityNote);
-  return 'i' + lines.length + ':' + scoreSyncHashString(lines.join(';'));
-}
-
-// 内部完整状态签名（含 note_id 与顺序），仅用于判断 snapshot 是否需要刷新
-function scoreSyncStateNotesSig(notes) {
-  var parts = [];
+function scoreSyncSignNotes(notes) {
+  // Max v8 的包脚本运行在全局上下文，反复查全局函数/全局 var 很慢；
+  // 把哈希器与缓冲引用放到本次调用局部，热循环内只做局部变量访问。
+  var imul = Math.imul;
+  var FNV = 0x01000193;
+  var f64 = new Float64Array(1);
+  var u32 = new Uint32Array(f64.buffer);
+  function mix(h, x) {
+    return imul(h ^ (x | 0), FNV);
+  }
+  function hashNum(h, n) {
+    if (n === 0) n = 0; // -0 与 0 等价
+    if (n !== n) {
+      h = mix(h, 0x7ff80000);
+      return mix(h, 0);
+    }
+    f64[0] = n;
+    h = mix(h, u32[0]);
+    return mix(h, u32[1]);
+  }
+  function hashStr(h, s) {
+    s = String(s);
+    for (var i = 0; i < s.length; i++) h = mix(h, s.charCodeAt(i));
+    return h;
+  }
+  function hashId(h, id) {
+    if (id === null) return mix(h, 0x4e554c4c);
+    var t = typeof id;
+    if (t === 'number') return hashNum(mix(h, 0x4e554d), id);
+    if (t === 'string') return hashStr(mix(h, 0x535452), id);
+    if (t === 'boolean') return mix(h, id ? 0x545255 : 0x46414c);
+    if (t === 'undefined') return mix(h, 0x554e4446);
+    // 对象/函数 note_id 是罕见路径：保持旧状态签名以 JSON 表示判断等价性。
+    return hashStr(mix(h, 0x4f424a), JSON.stringify(id));
+  }
+  var sA = 0x811c9dc5 | 0, sB = 0x9e3779b9 | 0;
+  var iA = 0x2545f491 | 0, iB = 0x85ebca6b | 0;
+  var tA = 0xc2b2ae35 | 0, tB = 0x27d4eb2f | 0;
+  var a, b, n;
+  var count = 0;
   if (notes && notes.length) {
-    for (var i = 0; i < notes.length; i++) {
-      if (notes[i]) parts.push(JSON.stringify(notes[i]));
+    for (var k = 0; k < notes.length; k++) {
+      n = notes[k];
+      if (!n) continue;
+      count++;
+      // score：5 个字段
+      a = 0x811c9dc5 | 0; b = 0x5381 | 0;
+      a = hashNum(a, n.pitch); b = hashNum(b, n.pitch);
+      a = hashNum(a, n.start_time); b = hashNum(b, n.start_time);
+      a = hashNum(a, n.duration); b = hashNum(b, n.duration);
+      a = hashNum(a, n.velocity); b = hashNum(b, n.velocity);
+      a = mix(a, n.mute); b = mix(b, n.mute);
+      sA = (sA + a) | 0; sB = (sB + b) | 0;
+      // identity：score 的 5 字段 + 概率 3 字段
+      a = 0x2545f491 | 0; b = 0x9e3779b9 | 0;
+      a = hashNum(a, n.pitch); b = hashNum(b, n.pitch);
+      a = hashNum(a, n.start_time); b = hashNum(b, n.start_time);
+      a = hashNum(a, n.duration); b = hashNum(b, n.duration);
+      a = hashNum(a, n.velocity); b = hashNum(b, n.velocity);
+      a = mix(a, n.mute); b = mix(b, n.mute);
+      a = hashNum(a, n.probability); b = hashNum(b, n.probability);
+      a = hashNum(a, n.velocity_deviation); b = hashNum(b, n.velocity_deviation);
+      a = hashNum(a, n.release_velocity); b = hashNum(b, n.release_velocity);
+      iA = (iA + a) | 0; iB = (iB + b) | 0;
+      // state：按顺序折叠全部字段与 note_id
+      tA = hashId(tA, n.note_id); tB = hashId(tB, n.note_id);
+      tA = hashNum(tA, n.pitch); tB = hashNum(tB, n.pitch);
+      tA = hashNum(tA, n.start_time); tB = hashNum(tB, n.start_time);
+      tA = hashNum(tA, n.duration); tB = hashNum(tB, n.duration);
+      tA = hashNum(tA, n.velocity); tB = hashNum(tB, n.velocity);
+      tA = hashNum(tA, n.probability); tB = hashNum(tB, n.probability);
+      tA = hashNum(tA, n.velocity_deviation); tB = hashNum(tB, n.velocity_deviation);
+      tA = hashNum(tA, n.release_velocity); tB = hashNum(tB, n.release_velocity);
+      tA = mix(tA, n.mute); tB = mix(tB, n.mute);
     }
   }
-  return 'f' + parts.length + ':' + scoreSyncHashString(parts.join('\u0001'));
+  return {
+    score: 's' + count + ':' + scoreSyncHex32(sA) + scoreSyncHex32(sB),
+    identity: 'i' + count + ':' + scoreSyncHex32(iA) + scoreSyncHex32(iB),
+    state: 'f' + count + ':' + scoreSyncHex32(tA) + scoreSyncHex32(tB),
+  };
+}
+
+function scoreSyncExportSignNotes(notes) {
+  // 导出函数可能被外部/测试用原始 note 对象调用：先按模块同一 normalize 口径补默认值、
+  // 处理别名/数组/数值转换再签名；内部 _readClipNotes 已持有规范化数组，直接走 signNotes。
+  if (!Array.isArray(notes)) return scoreSyncSignNotes([]);
+  return scoreSyncSignNotes(scoreSyncNormalizeNotes(notes));
+}
+function scoreSyncNotesSig(notes) { return scoreSyncExportSignNotes(notes).score; }
+function scoreSyncIdentityNotesSig(notes) { return scoreSyncExportSignNotes(notes).identity; }
+function scoreSyncStateNotesSig(notes) { return scoreSyncExportSignNotes(notes).state; }
+
+// ---------------------------------------------------------------------------
+// v0.3 未改动快速比较：与 normalize 完全相同的字段口径，单趟逐项比较，无分配/无排序。
+// 返回 true 表示与上次成功读取的规范化音符（含顺序、note_id）完全一致。
+// ---------------------------------------------------------------------------
+
+function scoreSyncNotesUnchanged(raw, prev) {
+  // 全部转换内联并缓存内置函数引用：Max v8/VM 中全局查找相对昂贵，此函数每 300ms 处理整片段。
+  var isArray = Array.isArray;
+  if (!isArray(raw) || !isArray(prev)) return false;
+  var isf = isFinite;
+  var num = Number;
+  var nan = 0 / 0;
+  var j = 0;
+  var plen = prev.length;
+  var rlen = raw.length;
+  for (var i = 0; i < rlen; i++) {
+    var n = raw[i];
+    if (!n) continue;
+    if (j >= plen) return false;
+    var p = prev[j];
+    var nid = (n.note_id !== undefined && n.note_id !== null)
+      ? n.note_id : (n.id !== undefined ? n.id : i);
+    var pid = p.note_id;
+    // 对象/函数型 note_id 可能被原地修改，引用相等不足以证明内容未变 → 走慢路径用状态签名核对。
+    if (nid !== null && (typeof nid === 'object' || typeof nid === 'function')) return false;
+    if (pid !== null && (typeof pid === 'object' || typeof pid === 'function')) return false;
+    if (!(nid === pid || (nid !== nid && pid !== pid))) return false;
+
+    var v = n.pitch;
+    if (isArray(v)) v = v[0];
+    var x = num(v);
+    if (!isf(x)) x = nan;
+    var y = p.pitch;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.start_time !== undefined ? n.start_time : n.startTime;
+    if (isArray(v)) v = v[0];
+    x = num(v);
+    if (!isf(x)) x = nan;
+    y = p.start_time;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.duration;
+    if (isArray(v)) v = v[0];
+    x = num(v);
+    if (!isf(x)) x = nan;
+    y = p.duration;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.velocity;
+    if (isArray(v)) v = v[0];
+    x = num(v);
+    if (!isf(x)) x = 100;
+    y = p.velocity;
+    if (!(x === y || (x !== x && y !== y))) return false;
+
+    v = n.mute !== undefined ? n.mute : n.muted;
+    if (isArray(v)) v = v[0];
+    var m;
+    if (v === true || v === 'true') m = 1;
+    else if (v === false || v === 'false') m = 0;
+    else {
+      x = num(v);
+      m = isf(x) ? (x ? 1 : 0) : 0;
+    }
+    if (m !== p.mute) return false;
+
+    if (n.probability !== undefined) {
+      v = n.probability;
+      if (isArray(v)) v = v[0];
+      x = num(v);
+      if (!isf(x)) x = 1;
+      y = p.probability;
+      if (!(x === y || (x !== x && y !== y))) return false;
+    } else if (p.probability !== 1) return false;
+
+    if (n.velocity_deviation !== undefined) {
+      v = n.velocity_deviation;
+      if (isArray(v)) v = v[0];
+      x = num(v);
+      if (!isf(x)) x = 0;
+      y = p.velocity_deviation;
+      if (!(x === y || (x !== x && y !== y))) return false;
+    } else if (p.velocity_deviation !== 0) return false;
+
+    if (n.release_velocity !== undefined) {
+      v = n.release_velocity;
+      if (isArray(v)) v = v[0];
+      x = num(v);
+      if (!isf(x)) x = 64;
+      y = p.release_velocity;
+      if (!(x === y || (x !== x && y !== y))) return false;
+    } else if (p.release_velocity !== 64) return false;
+
+    j++;
+  }
+  return j === plen;
 }
 
 function scoreSyncClipMetaSig(meta) {
@@ -381,12 +540,15 @@ function ScoreSync(gateway, options) {
   }
   o.previewBeats = scoreSyncClampNumber(o.previewBeats, SCORE_SYNC_DEFAULTS.previewBeats, 0);
   o.pastBeats = scoreSyncClampNumber(o.pastBeats, SCORE_SYNC_DEFAULTS.pastBeats, 0);
+  o.budgetMs = scoreSyncClampNumber(o.budgetMs, 0, 0);
   this.options = o;
 
   this.roles = options.roles !== undefined ? options.roles : {};
   this._candidateKeys = {};
   this._candidateRefreshKeys = {};
   this._trackCache = new Map();
+  this._noteTexts = new Map();
+  this._noteTextChars = 0;
   this._trackOrder = [];
   this._prevMetaSig = '';
   this._structureEpoch = 0;
@@ -416,6 +578,10 @@ function ScoreSync(gateway, options) {
     batchesCompleted: 0,
     batchesFailed: 0,
     batchesStale: 0,
+    notesFastSkips: 0,
+    notesParseSkips: 0,
+    notesSlowReads: 0,
+    signatureBuilds: 0,
   };
 }
 
@@ -867,6 +1033,7 @@ ScoreSync.prototype._pendingState = function (now, priority) {
   var forcedPendingKeys = [];
   var pollDueKeys = [];
   var eligibleCount = 0;
+  var nextDueAt = 0;
   var seq = 0;
   for (var ti = 0; ti < this._trackOrder.length; ti++) {
     var track = this._trackCache.get(this._trackOrder[ti]);
@@ -877,6 +1044,8 @@ ScoreSync.prototype._pendingState = function (now, priority) {
       eligibleCount++;
       var active = priority.isActive(clip);
       var interval = active ? this.options.activePollMs : this.options.normalPollMs;
+      var watch = active && this.gateway.noteWatch && this.gateway.noteWatch(clip.path, clip.key);
+      if (watch) interval = watch.dirty ? 0 : Math.min(1200, this.options.normalPollMs);
       var elapsed = now - clip.lastSuccessMs;
       var due = false;
       var forced = false;
@@ -891,6 +1060,16 @@ ScoreSync.prototype._pendingState = function (now, priority) {
         due = true;
         pollDueKeys.push(clip.key);
       }
+      if (!clip.needsRead) {
+        if (clip.pendingMetaSig) {
+          // 元数据待提交：在去抖到期时唤醒一次，避免被排除出 nextDueAt 后等下一整轮。
+          var metaDueAt = clip.pendingMetaSinceMs + this.options.metaDebounceMs;
+          if (nextDueAt === 0 || metaDueAt < nextDueAt) nextDueAt = metaDueAt;
+        } else if (!due) {
+          var dueAt = clip.lastSuccessMs + interval;
+          if (nextDueAt === 0 || dueAt < nextDueAt) nextDueAt = dueAt;
+        }
+      }
       if (due) {
         tasks.push({
           clip: clip, track: track, active: active, forced: forced,
@@ -902,6 +1081,10 @@ ScoreSync.prototype._pendingState = function (now, priority) {
   }
   tasks.sort(function (a, b) {
     if (a.forced !== b.forced) return a.forced ? -1 : 1;
+    // 非强制任务按绝对未读时长（lastSuccess 越旧越先）排序，而不是按轮询周期
+    // 归一化后的比例：饱和时活跃片段的相对超期涨得更快，会永久压住普通片段。
+    // 同未读时长才偏向活跃片段，再按遍历顺序稳定排序。
+    if (!a.forced && a.lastSuccessMs !== b.lastSuccessMs) return a.lastSuccessMs - b.lastSuccessMs;
     if (a.active !== b.active) return a.active ? -1 : 1;
     if (a.lastSuccessMs !== b.lastSuccessMs) return a.lastSuccessMs - b.lastSuccessMs;
     return a.seq - b.seq;
@@ -911,6 +1094,7 @@ ScoreSync.prototype._pendingState = function (now, priority) {
     forcedPendingKeys: forcedPendingKeys,
     pollDueKeys: pollDueKeys,
     eligibleCount: eligibleCount,
+    nextDueAt: nextDueAt,
   };
 };
 
@@ -967,6 +1151,26 @@ ScoreSync.prototype._fillBatchStats = function (callStats, now) {
   }
 };
 
+// 仅保存原文和轻量令牌，不引用已移除的轨道、音符或 LiveAPI 对象。
+// 最多 64 份、12 Mi 个 UTF-16 码元。超大结果及非字符串走逐项比较。
+ScoreSync.prototype._rememberNoteText = function (clip, text) {
+  var maxChars = 12 * 1024 * 1024;
+  var cache = this._noteTexts;
+  if (cache.has(clip.textToken)) {
+    this._noteTextChars -= cache.get(clip.textToken).length;
+    cache.delete(clip.textToken);
+  }
+  if (!text || text.length > maxChars) return;
+  while (cache.size >= 64 || this._noteTextChars + text.length > maxChars) {
+    var first = cache.keys().next().value;
+    this._noteTextChars -= cache.get(first).length;
+    cache.delete(first);
+  }
+  if (!clip.textToken) clip.textToken = {};
+  cache.set(clip.textToken, text);
+  this._noteTextChars += text.length;
+};
+
 ScoreSync.prototype._readClipNotes = function (task, now, callStats) {
   var clip = task.clip;
   var track = task.track;
@@ -977,27 +1181,46 @@ ScoreSync.prototype._readClipNotes = function (task, now, callStats) {
   this.counters.notesReads++;
   var err = null;
   try {
-    var raw = this.gateway.getNotes(clip.path);
-    var normalized = scoreSyncNormalizeNotes(raw);
-    var sSig = scoreSyncNotesSig(normalized);
-    var iSig = scoreSyncIdentityNotesSig(normalized);
-    var stSig = scoreSyncStateNotesSig(normalized);
-    var changed = !clip.hadSuccess || sSig !== clip.scoreNotesSig
-      || iSig !== clip.identityNotesSig || stSig !== clip.stateNotesSig;
-    if (changed) {
-      callStats.notesChanged++;
-      this.counters.notesChanged++;
+    var memo = { previous: this._noteTexts.get(clip.textToken), notes: clip.hadSuccess ? clip.notes : null };
+    var raw = this.gateway.getNotes(clip.path, memo);
+    var unchanged = memo.hit || (clip.hadSuccess && scoreSyncNotesUnchanged(raw, clip.notes));
+    if (memo.hit) this.counters.notesParseSkips++;
+    if (unchanged) {
+      // 快速路径：内容与上次完全相同（包括“新数组、相同内容”）。跳过规范化、排序与序列化。
+      // 保留上次的规范化数组/签名作为快照数据（内容等价），不置 _stateDirty。
+      callStats.notesFastSkips++;
+      this.counters.notesFastSkips++;
+    } else {
+      // 慢路径：任意字段、note_id 或顺序变化，或首次读取。按原 v0.2 语义规范化并重算三份签名。
+      var normalized = scoreSyncNormalizeNotes(raw);
+      // 三份签名单趟计算，避免同一片段依次排序/序列化三次。
+      var sigs = scoreSyncSignNotes(normalized);
+      var sSig = sigs.score;
+      var iSig = sigs.identity;
+      var stSig = sigs.state;
+      callStats.signatureBuilds += 3;
+      this.counters.signatureBuilds += 3;
+      var changed = !clip.hadSuccess || sSig !== clip.scoreNotesSig
+        || iSig !== clip.identityNotesSig || stSig !== clip.stateNotesSig;
+      if (changed) {
+        callStats.notesChanged++;
+        this.counters.notesChanged++;
+      }
+      clip.notes = normalized;
+      clip.scoreNotesSig = sSig;
+      clip.identityNotesSig = iSig;
+      clip.stateNotesSig = stSig;
+      callStats.notesSlowReads++;
+      this.counters.notesSlowReads++;
+      if (changed) this._stateDirty = true;
     }
-    clip.notes = normalized;
-    clip.scoreNotesSig = sSig;
-    clip.identityNotesSig = iSig;
-    clip.stateNotesSig = stSig;
+    // 完整解析和签名都成功后才能提交，失败重试绝不拿坏 JSON 命中。
+    this._rememberNoteText(clip, memo.text);
     clip.hadSuccess = true;
     clip.needsRead = false;
     clip.lastAttemptMs = now;
     clip.lastSuccessMs = now;
     clip.lastError = null;
-    if (changed) this._stateDirty = true;
   } catch (e) {
     err = {
       path: clip.path, scope: 'notes', trackIndex: track.index, trackKey: track.key,
@@ -1112,6 +1335,28 @@ ScoreSync.prototype._buildSnapshot = function () {
         looping: m.looping, loop_start: m.loop_start, loop_end: m.loop_end,
         notes: c.eligible ? c.notes : [],
       });
+    }
+    // 身份指纹缓存键：仅由 fingerprintTrack 真正读取的 MIDI clip 元数据与身份音符内容
+    // 决定（与轨名/轨序/clip key/note_id/顺序无关），供 settings-state 在未变轨上跳过重算。
+    var fpParts = [];
+    for (var fj = 0; fj < t.clips.length; fj++) {
+      var fc = t.clips[fj];
+      var fm = fc.meta;
+      var fmidi = fm.is_midi_clip === 1 || fm.is_midi_clip === true || fm.is_midi_clip === '1';
+      if (!fmidi) continue;
+      fpParts.push(fc.metaSig + '|' + (fc.eligible ? fc.identityNotesSig : '') + '|' + (fc.hadSuccess ? 1 : 0));
+    }
+    fpParts.sort();
+    try {
+      Object.defineProperty(st, '_fpKey', {
+        value: fpParts.join('\n'), enumerable: false, configurable: true,
+      });
+      Object.defineProperty(st, '_snapshotImmutable', {
+        value: true, enumerable: false, configurable: true,
+      });
+    } catch (e) {
+      st._fpKey = fpParts.join('\n');
+      st._snapshotImmutable = true;
     }
     tracks.push(st);
   }
@@ -1247,8 +1492,10 @@ ScoreSync.prototype.sync = function (now, env) {
 
   var callStats = {
     metaReads: 0, notesReads: 0, notesFailed: 0, notesChanged: 0,
+    notesFastSkips: 0, notesSlowReads: 0, signatureBuilds: 0, budgetExhausted: false,
     forcedReads: 0, pollReads: 0,
     clipsEligible: 0, clipsPending: 0, pollsPending: 0,
+    nextDueAt: 0,
     budget: 0, cadenceMs: 0,
     publishes: 0, statePublishes: 0,
     metaMs: 0, notesMs: 0, slowestNotesReadMs: 0, durationMs: 0,
@@ -1268,6 +1515,7 @@ ScoreSync.prototype.sync = function (now, env) {
     callStats.clipsEligible = stateErr.eligibleCount;
     callStats.clipsPending = stateErr.forcedPendingKeys.length;
     callStats.pollsPending = stateErr.pollDueKeys.length;
+    callStats.nextDueAt = stateErr.nextDueAt;
     var errList = scan.errors.concat(this._collectClipErrors());
     this._finishStats(callStats, syncStarted, now);
     return this._result(false, scoreSyncNoFlags(), errList, callStats, stateErr.forcedPendingKeys);
@@ -1281,6 +1529,11 @@ ScoreSync.prototype.sync = function (now, env) {
   if (before.tasks.length && budget > 0) {
     var attempted = 0;
     for (var i = 0; i < before.tasks.length && attempted < budget; i++) {
+      var budgetMs = Number(env.budgetMs !== undefined && env.budgetMs !== null ? env.budgetMs : this.options.budgetMs) || 0;
+      if (budgetMs > 0 && attempted > 0 && (Date.now() - syncStarted) >= budgetMs) {
+        callStats.budgetExhausted = true;
+        break;
+      }
       var task = before.tasks[i];
       if (!task.clip.eligible) continue;
       if (task.forced && !this._batch) this._openBatch(now);
@@ -1299,6 +1552,7 @@ ScoreSync.prototype.sync = function (now, env) {
   var clipErrors = this._collectClipErrors();
   callStats.clipsPending = after.forcedPendingKeys.length;
   callStats.pollsPending = after.pollDueKeys.length;
+  callStats.nextDueAt = after.nextDueAt;
   // 发布门：只看向待强制读取的片段 + 未解决读取错误；普通到期不阻塞
   var complete = after.forcedPendingKeys.length === 0 && clipErrors.length === 0;
 
@@ -1333,5 +1587,6 @@ if (typeof module !== 'undefined' && module.exports) {
     scoreSyncNotesSig: scoreSyncNotesSig,
     scoreSyncIdentityNotesSig: scoreSyncIdentityNotesSig,
     scoreSyncStateNotesSig: scoreSyncStateNotesSig,
+    scoreSyncNotesUnchanged: scoreSyncNotesUnchanged,
   };
 }

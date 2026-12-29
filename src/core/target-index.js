@@ -32,6 +32,8 @@
 
 var TI_EPS = 1e-9;
 var TI_DEFAULT_MAX_ROUNDS = 256;
+var TI_PITCH_KEYS = [];
+for (var TI_PK = 0; TI_PK < 128; TI_PK++) TI_PITCH_KEYS[TI_PK] = 'p' + TI_PK;
 
 function tiTruthy(v) {
   return v === true || v === 1 || v === '1';
@@ -157,41 +159,84 @@ function TargetIndex(targets, options) {
 
 TargetIndex.prototype._build = function (targets) {
   var list = (targets && typeof targets.length === 'number') ? targets : [];
-  var rows = [];
+  var num = Number;
+  var isf = isFinite;
+  var str = String;
+  var sorted = new Array(list.length);
+  var endVals = new Array(list.length);
+  var pitchVals = new Array(list.length);
+  var kept = 0;
   var skipped = 0;
+  // 快路径：上游 buildArrangementTargets 与 visibleTargets 过滤都保持
+  // (onsetBeat, pitch, id) 升序。已有序时无需为每个目标建行对象再排序；
+  // 乱序/非法输入仍走原排序路径，语义一致。
+  var ordered = true;
+  var prevOnset = 0;
+  var prevPitch = 0;
+  var prevId = null;
+  var havePrev = false;
   for (var i = 0; i < list.length; i++) {
     var t = list[i];
     if (!t || typeof t !== 'object') { skipped++; continue; }
-    var onset = Number(t.onsetBeat);
-    var end = Number(t.endBeat);
-    var pitch = Number(t.pitch);
-    if (!isFinite(onset) || !isFinite(end) || !isFinite(pitch)) { skipped++; continue; }
-    rows.push({
-      t: t,
-      order: i,
-      onset: onset,
-      end: end,
-      pitch: pitch,
-      idVal: t.id,
-    });
+    var onset = num(t.onsetBeat);
+    var end = num(t.endBeat);
+    var pitch = num(t.pitch);
+    if (!isf(onset) || !isf(end) || !isf(pitch)) { skipped++; continue; }
+    if (ordered && havePrev) {
+      if (onset < prevOnset) ordered = false;
+      else if (onset === prevOnset) {
+        if (pitch < prevPitch) ordered = false;
+        else if (pitch === prevPitch) {
+          var idVal = t.id;
+          if (idVal !== prevId && !(idVal > prevId)) ordered = false;
+        }
+      }
+    }
+    sorted[kept] = t;
+    endVals[kept] = end;
+    pitchVals[kept] = pitch;
+    kept++;
+    havePrev = true;
+    prevOnset = onset;
+    prevPitch = pitch;
+    prevId = t.id;
   }
-  rows.sort(function (a, b) {
-    if (a.onset !== b.onset) return a.onset - b.onset;
-    if (a.pitch !== b.pitch) return a.pitch - b.pitch;
-    if (a.idVal !== b.idVal) return a.idVal < b.idVal ? -1 : 1;
-    return a.order - b.order;
-  });
-
-  var n = rows.length;
-  var sorted = new Array(n);
+  sorted.length = kept;
+  endVals.length = kept;
+  pitchVals.length = kept;
+  if (!ordered) {
+    var rows = [];
+    for (var ri = 0; ri < list.length; ri++) {
+      var rt = list[ri];
+      if (!rt || typeof rt !== 'object') continue;
+      var ro = num(rt.onsetBeat);
+      var re = num(rt.endBeat);
+      var rp = num(rt.pitch);
+      if (!isf(ro) || !isf(re) || !isf(rp)) continue;
+      rows.push({ t: rt, order: ri, onset: ro, end: re, pitch: rp, idVal: rt.id });
+    }
+    rows.sort(function (a, b) {
+      if (a.onset !== b.onset) return a.onset - b.onset;
+      if (a.pitch !== b.pitch) return a.pitch - b.pitch;
+      if (a.idVal !== b.idVal) return a.idVal < b.idVal ? -1 : 1;
+      return a.order - b.order;
+    });
+    sorted = new Array(rows.length);
+    endVals = new Array(rows.length);
+    pitchVals = new Array(rows.length);
+    for (var rj = 0; rj < rows.length; rj++) {
+      sorted[rj] = rows[rj].t;
+      endVals[rj] = rows[rj].end;
+      pitchVals[rj] = rows[rj].pitch;
+    }
+  }
+  var n = sorted.length;
   var size = 1;
   while (size < n) size <<= 1;
   var maxEnd = new Array(size * 2);
-  for (var k = 0; k < maxEnd.length; k++) maxEnd[k] = -Infinity;
+  maxEnd.fill(-Infinity);
   for (var j = 0; j < n; j++) {
-    var row = rows[j];
-    sorted[j] = row.t;
-    maxEnd[size + j] = row.end;
+    maxEnd[size + j] = endVals[j];
   }
   for (var node = size - 1; node >= 1; node--) {
     var left = maxEnd[node * 2];
@@ -201,13 +246,17 @@ TargetIndex.prototype._build = function (targets) {
 
   var pitchLists = Object.create(null);
   var byId = Object.create(null);
+  // 音高键预先建表，避免对每个目标反复拼字符串。
+  var pitchKeys = TI_PITCH_KEYS;
   for (var q = 0; q < n; q++) {
     var item = sorted[q];
-    var pkey = 'p' + String(Number(item.pitch));
+    var pv = pitchVals[q];
+    var pkey = (pv >= 0 && pv <= 127 && (pv | 0) === pv)
+      ? pitchKeys[pv] : ('p' + str(pv));
     var bucket = pitchLists[pkey];
     if (!bucket) { bucket = []; pitchLists[pkey] = bucket; }
-    bucket.push(item);
-    var idKey = String(item.id);
+    bucket[bucket.length] = item;
+    var idKey = item.id;
     if (byId[idKey] === undefined) byId[idKey] = item;
   }
 

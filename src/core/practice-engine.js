@@ -64,11 +64,17 @@ function PracticeEngine(options) {
   this.scheduler = new D.DemoScheduler(this.arbiter, { channel: 0, gapMs: options.gapMs });
   this.judge = new D.Judge();
   this.index = { targets: [], counts: null, issues: [] };
+  this._targetCache = null;
+  // 角色切换尚未完成时，仅从调度目标中屏蔽发生变化的轨道；UI/判定索引
+  // 仍保留上一完整快照，未变轨道的活动声部与后续起音不受影响。
+  this._roleTargets = null;
+  this._roleTrackSig = '';
   this.targetIndex = new D.TargetIndex([]);
   this.visibleIndex = new D.TargetIndex([]);
   this.visibleTargets = [];
   this.hiddenUnsplit = 0;
   this.scoreVersion = 0;
+  this._indexRebuildPending = false;
   this.transport = {
     beat: 0, bpm: 120, playing: false, wallMs: 0,
     loop: false, loopStart: 0, loopEnd: 0, valid: false,
@@ -94,13 +100,29 @@ function PracticeEngine(options) {
 
 PracticeEngine.prototype._refreshDerived = function () {
   var policy = this.policy;
-  var visible = [];
-  for (var i = 0; i < this.index.targets.length; i++) {
-    var t = this.index.targets[i];
-    if (policy.visibleRoles.indexOf(t.role) >= 0) visible.push(t);
+  var allVisible = policy.visibleRoles.indexOf('left') >= 0
+    && policy.visibleRoles.indexOf('right') >= 0
+    && policy.visibleRoles.indexOf('unsplit') >= 0;
+  var visible;
+  if (allVisible) {
+    visible = this.index.targets;
+  } else {
+    visible = [];
+    for (var i = 0; i < this.index.targets.length; i++) {
+      var t = this.index.targets[i];
+      if (policy.visibleRoles.indexOf(t.role) >= 0) visible.push(t);
+    }
   }
   this.visibleTargets = visible;
-  this.visibleIndex = new this._D.TargetIndex(visible);
+  // 双手/全部角色可见时（最常见的 49 键双手模式），可见目标就是全部目标：
+  // 复用同一 TargetIndex，避免对 50k 目标重复建树/排序。手部模式或角色筛选
+  // 产生子集时仍单独建 visibleIndex。
+  if (visible.length === this.index.targets.length && this.targetIndex
+      && this.targetIndex.count === this.index.targets.length) {
+    this.visibleIndex = this.targetIndex;
+  } else {
+    this.visibleIndex = new this._D.TargetIndex(visible);
+  }
   this.hiddenUnsplit = (policy.hiddenRoles.indexOf('unsplit') >= 0)
     ? this._D.countTargetsByRole(this.index.targets, 'unsplit')
     : 0;
@@ -110,7 +132,14 @@ PracticeEngine.prototype._rebuildIndexes = function (versionChanged) {
   var arr = (this.index && this.index.targets) || [];
   for (var i = 0; i < arr.length; i++) {
     // 稳定目标顺序供同分 tie-break；放在非枚举属性，避免影响消息序列化。
-    try { Object.defineProperty(arr[i], '_order', { value: i, enumerable: false, configurable: true }); } catch (e) { arr[i]._order = i; }
+    if (arr[i]._order === i && Object.prototype.hasOwnProperty.call(arr[i], '_order')) continue;
+    try {
+      Object.defineProperty(arr[i], '_order', {
+        value: i, enumerable: false, configurable: true, writable: true,
+      });
+    } catch (e) {
+      arr[i]._order = i;
+    }
   }
   this.targetIndex = new this._D.TargetIndex(arr);
   this._refreshDerived();
@@ -177,7 +206,11 @@ PracticeEngine.prototype.getPolicy = function () {
 
 PracticeEngine.prototype.setArrangementSnapshot = function (snapshot) {
   this.snapshot = snapshot;
-  this.index = this._D.buildArrangementTargets(snapshot, this.settings);
+  this.index = this._D.buildArrangementTargets(snapshot, this.settings, this._targetCache);
+  this._targetCache = this.index._cache || null;
+  this._indexRebuildPending = false;
+  this._roleTargets = null;
+  this._roleTrackSig = '';
   this.scoreVersion++;
   this._rebuildIndexes(true);
   return this.index;
@@ -188,14 +221,74 @@ PracticeEngine.prototype.setArrangementSnapshot = function (snapshot) {
  * 这里从 snapshot 唯一一次 buildArrangementTargets，再建立显示/判定窗口。
  * 只有新版本号才替换；半成品由 ScoreSync 拦截，不会到这里。
  */
-PracticeEngine.prototype.setPublishedIndex = function (publication) {
+PracticeEngine.prototype.applyPublishedTargets = function (publication) {
   if (!publication) return false;
   var newVersion = Number(publication.version) || 0;
   if (!(newVersion > this.scoreVersion)) return false;
   this.scoreVersion = newVersion;
   this.snapshot = publication.snapshot || this.snapshot;
-  this.index = this._D.buildArrangementTargets(this.snapshot, this.settings);
+  this.index = this._D.buildArrangementTargets(this.snapshot, this.settings, this._targetCache);
+  this._targetCache = this.index._cache || null;
+  this._roleTargets = null;
+  this._roleTrackSig = '';
+  // 调度器只需要 index.targets；判定/窗口查询所需的 TargetIndex 留到同一拍的
+  // engine.tick 之后完成，避免把“必须先换新目标再调度”与全量索引重建叠在一起。
+  this._indexRebuildPending = true;
+  return true;
+};
+
+/*
+ * 角色切换 incomplete 期间的选择性调度过滤：
+ *  - 旧快照中撤销/替换的轨道立即从自动调度中屏蔽并释放其活动音；
+ *  - 未变轨道的目标、长音与后续起音完整保留；
+ *  - 完整新快照发布后由 applyPublishedTargets/setArrangementSnapshot 自动解除。
+ */
+PracticeEngine.prototype.setRoleChangeTrackFilter = function (blockedTrackKeys) {
+  var keys = Array.isArray(blockedTrackKeys) ? blockedTrackKeys : [];
+  var norm = [];
+  for (var i = 0; i < keys.length; i++) norm.push(String(keys[i]));
+  norm.sort();
+  var sig = norm.join('\u0000');
+  if (sig === this._roleTrackSig) return [];
+  this._roleTrackSig = sig;
+  if (norm.length === 0) {
+    this._roleTargets = null;
+    return [];
+  }
+  var blocked = new Map();
+  for (var j = 0; j < norm.length; j++) blocked.set(norm[j], true);
+  var source = (this.index && this.index.targets) || [];
+  var filtered = [];
+  for (var k = 0; k < source.length; k++) {
+    if (!blocked.has(String(source[k].trackKey))) filtered.push(source[k]);
+  }
+  // 旧索引里没有这些轨道的目标（例如纯新增角色）时仍使用原数组，
+  // 避免无谓地让调度器按新数组重建排序/索引。
+  this._roleTargets = filtered.length === source.length ? null : filtered;
+  var res = this.scheduler.releaseTracksNow(blocked, 'role_change');
+  for (var ri = 0; ri < res.events.length; ri++) {
+    if (res.events[ri].type === 'off') this.stats.demoOff++;
+  }
+  return res.bytes;
+};
+
+PracticeEngine.prototype.finishPublishedIndexes = function () {
+  if (!this._indexRebuildPending) return false;
+  this._indexRebuildPending = false;
   this._rebuildIndexes(true);
+  return true;
+};
+
+PracticeEngine.prototype.setPublishedIndex = function (publication) {
+  if (!publication) return false;
+  var newVersion = Number(publication.version) || 0;
+  if (!this.applyPublishedTargets(publication)) {
+    if (this._indexRebuildPending && newVersion === this.scoreVersion) {
+      return this.finishPublishedIndexes();
+    }
+    return false;
+  }
+  this.finishPublishedIndexes();
   return true;
 };
 
@@ -259,7 +352,7 @@ PracticeEngine.prototype.tick = function (transport) {
   this._loopKey = loopKeyBefore;
   if (loopKeyChanged) { this.judge.reset(); this._clearTransientFeedback(); this.loopCycle = 0; }
 
-  var res = this.scheduler.update(this.transport, this.index.targets, roles);
+  var res = this.scheduler.update(this.transport, this._roleTargets || this.index.targets, roles);
   if (res.discontinuity) {
     this.stats.resyncs++;
     this._clearTransientFeedback();
@@ -391,11 +484,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev, atMs) {
   var candidates = this._candidatesForJudgment(ev.note, liveBeat);
   // 过晚补按不限在起音附近：另按当前拍位查整个仍在发声的同音小节。
   // 这里复用与持续重合相同的窗口，让 500ms/1s 后的长音补按仍能给向下折角。
-  var overlaps = [];
-  var sounding = this._soundingTargetsAt(liveBeat);
-  for (var i = 0; i < sounding.length; i++) {
-    if (sounding[i].pitch === ev.note) overlaps.push(sounding[i]);
-  }
+  var overlaps = this._soundingTargetsAt(liveBeat, ev.note);
   var result = this.judge.evaluate({
     pitch: ev.note,
     liveBeat: liveBeat,
@@ -421,7 +510,7 @@ PracticeEngine.prototype._evaluateLiveAttack = function (ev, atMs) {
  * 当前拍位下仍与判定线相交的可见目标出现（当前轮；循环内裁到右边界）。
  * 与窗口/判定相同的绝对轮次键；用于 sustained 显示和过晚补按。
  */
-PracticeEngine.prototype._soundingTargetsAt = function (beat) {
+PracticeEngine.prototype._soundingTargetsAt = function (beat, pitch) {
   var out = [];
   if (!this.visibleIndex) return out;
   var tr = this.transport;
@@ -430,6 +519,7 @@ PracticeEngine.prototype._soundingTargetsAt = function (beat) {
   var baseList = this.visibleIndex.queryOverlaps(beat, beat + PE_EPS) || [];
   for (var i = 0; i < baseList.length; i++) {
     var t = baseList[i];
+    if (pitch !== undefined && t.pitch !== pitch) continue;
     if (loopOn) {
       if (inLoop) {
         if (t.onsetBeat < tr.loopStart - PE_EPS || t.onsetBeat >= tr.loopEnd - PE_EPS) continue;
@@ -463,17 +553,19 @@ PracticeEngine.prototype._pruneOnsets = function (now) {
   }
 };
 
-PracticeEngine.prototype.handleLiveByte = function (byte, atMs) {
+// Max 传入即时输出回调，先交付经过仲裁的 MIDI，再处理可选的演奏反馈。
+// 纯模块调用者未传回调时仍按原约定返回字节数组。
+PracticeEngine.prototype.handleLiveByte = function (byte, atMs, send) {
   var out = [];
   var events = this.parser.feed(byte);
   for (var i = 0; i < events.length; i++) {
     var ev = events[i];
     var bytes;
-    if (this._D.isNoteAttack(ev)) {
+    var attack = this._D.isNoteAttack(ev);
+    if (attack) {
       this.stats.liveNoteOn++;
       this.receivedLive = true;
       bytes = this.arbiter.liveNoteOn(ev.channel, ev.note, ev.velocity, ev.bytes);
-      this._evaluateLiveAttack(ev, atMs);
     } else if (this._D.isNoteRelease(ev)) {
       this.stats.liveNoteOff++;
       bytes = this.arbiter.liveNoteRelease(ev.channel, ev.note, ev.bytes);
@@ -485,7 +577,17 @@ PracticeEngine.prototype.handleLiveByte = function (byte, atMs) {
       bytes = ev.bytes;
     }
     if (!bytes) continue;
-    for (var j = 0; j < bytes.length; j++) out.push(bytes[j]);
+    if (send) send(bytes);
+    else for (var j = 0; j < bytes.length; j++) out.push(bytes[j]);
+    if (attack) {
+      try {
+        this._evaluateLiveAttack(ev, atMs);
+      } catch (e) {
+        delete this._onsetByPitch[ev.note];
+        this.stats.feedbackErrors = (this.stats.feedbackErrors || 0) + 1;
+        this.lastFeedbackError = String((e && e.message) || e);
+      }
+    }
   }
   return out;
 };

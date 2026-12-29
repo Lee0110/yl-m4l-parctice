@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const bundlePath = path.join(__dirname, '..', '..', 'build', 'core.bundle.js');
+const defaultBundlePath = path.join(__dirname, '..', '..', 'build', 'core.bundle.js');
 
 function clone(v) { return JSON.parse(JSON.stringify(v)); }
 
@@ -187,7 +187,9 @@ function makeEnv(options) {
   };
   context.globalThis = context;
   vm.createContext(context);
-  vm.runInContext(fs.readFileSync(bundlePath, 'utf8'), context, { filename: 'core.bundle.js' });
+  // bundlePath 可选：性能对照基准用同一假环境加载 v0.2 基线包或候选包。
+  const srcBundle = options.bundlePath || defaultBundlePath;
+  vm.runInContext(options.bundleSource || fs.readFileSync(srcBundle, 'utf8'), context, { filename: path.basename(srcBundle) });
   env.context = context;
 
   env.track = (id) => trackById(id);

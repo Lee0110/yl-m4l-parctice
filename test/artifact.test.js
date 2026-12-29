@@ -8,6 +8,11 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const root = path.join(__dirname, '..');
+const manifest = JSON.parse(fs.readFileSync(path.join(root, 'build', 'manifest.json'), 'utf8'));
+const deviceFiles = Object.keys(manifest.outputs).filter(file => file.endsWith('.amxd'));
+assert.equal(deviceFiles.length, 1);
+assert.match(deviceFiles[0], /^dist\/YL-Practice(?:-LowLatency|-Loop)?\.amxd$/);
+const devicePath = path.join(root, deviceFiles[0]);
 
 function parseAmxd(buffer) {
   const chunks = [];
@@ -22,14 +27,15 @@ function parseAmxd(buffer) {
   return chunks;
 }
 
-test('产物：dist/YL-Practice.amxd 是合法的 ampf/meta/ptch 容器', () => {
-  const buf = fs.readFileSync(path.join(root, 'dist', 'YL-Practice.amxd'));
+test('产物：本次构建的设备是合法的 ampf/meta/ptch 容器', () => {
+  const buf = fs.readFileSync(devicePath);
   const chunks = parseAmxd(buf);
   assert.deepEqual(chunks.map(c => c.field), ['ampf', 'meta', 'ptch']);
   assert.equal(chunks[0].data.toString('ascii'), 'mmmm'); // MIDI Effect
   assert.equal(chunks[1].data.length, 4);
   assert.equal(chunks[2].data[chunks[2].data.length - 1], 0);
   const patcher = JSON.parse(chunks[2].data.subarray(0, chunks[2].data.length - 1).toString('utf8')).patcher;
+  assert.deepEqual(patcher, JSON.parse(fs.readFileSync(path.join(root, 'build', 'YL-Practice.maxpat'), 'utf8')).patcher);
   assert.equal(patcher.title, 'YL 练琴');
   assert.equal(patcher.openinpresentation, 1);
   const win = patcher.boxes.find(({ box }) => box.text === 'p 练琴窗').box.patcher;
@@ -117,7 +123,7 @@ test('PRD2 产物：metro 仅由核心资格后的消息启动；pattrstorage/�
   assert.ok(lines.some(l => l.source[0] === pattr.id && l.destination[0] === prepend.id));
   assert.ok(lines.some(l => l.source[0] === prepend.id && l.destination[0] === core.id));
   // 设备路由输出和接线
-  const routeDev = boxes.find(b => b.text === 'route ylRoute ylDemo ylOpen');
+  const routeDev = boxes.find(b => b.text === 'route ylRoute ylDemo ylOpen ylMidiPath');
   assert.ok(routeDev);
   assert.ok(lines.some(l => l.source[0] === core.id && l.source[1] === 4 && l.destination[0] === routeDev.id));
   const pcontrol = boxes.find(b => b.text === 'pcontrol');
@@ -159,7 +165,6 @@ test('产物：构建不引用外部 JS 文件或第三方依赖', () => {
 test('ENG-02：产物哈希与当前源码一致，过期产物可被识别（npm test 会先重建）', () => {
   const manifestPath = path.join(root, 'build', 'manifest.json');
   assert.ok(fs.existsSync(manifestPath), '缺少 build/manifest.json：请运行 npm test 重建');
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const sha = (rel) => crypto.createHash('sha256').update(fs.readFileSync(path.join(root, rel))).digest('hex');
   for (const [rel, expected] of Object.entries(manifest.inputs)) {
     assert.equal(sha(rel), expected, '源码已变更但产物未重建（过期输入 ' + rel + '）：请运行 npm test');
@@ -167,6 +172,6 @@ test('ENG-02：产物哈希与当前源码一致，过期产物可被识别（np
   for (const [rel, expected] of Object.entries(manifest.outputs)) {
     assert.equal(sha(rel), expected, '生成物与清单不一致（可能被手工改动或过期 ' + rel + '）：请运行 npm test');
   }
-  assert.equal(fs.statSync(path.join(root, 'dist', 'YL-Practice.amxd')).size, manifest.amxdSize);
+  assert.equal(fs.statSync(devicePath).size, manifest.amxdSize);
   assert.equal(fs.statSync(path.join(root, 'build', 'YL-Practice.maxpat')).isFile(), true);
 });
